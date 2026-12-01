@@ -1,6 +1,7 @@
 import os
 import json
 import torch
+import pickle
 import hashlib
 from io import BytesIO
 from safetensors.torch import load_model
@@ -12,6 +13,26 @@ from .GPT_SoVITS import utils
 
 import sys
 sys.modules['utils'] = utils
+
+# CWE-502 mitigation: loading a crafted .ckpt/.pth with the pickle loader could run
+# arbitrary code. `weights_only=True` restricts deserialization to plain containers,
+# tensors and the allowlisted classes below.
+# GPT-SoVITS training scripts pickle the SoVITS config as an HParams instance under
+# the legacy module path "utils.HParams" (resolved here through the sys.modules shim).
+if hasattr(torch.serialization, "add_safe_globals"):
+    torch.serialization.add_safe_globals([(utils.HParams, "utils.HParams")])
+
+
+def load_torch_checkpoint(src, path: str):
+    try:
+        return torch.load(src, map_location="cpu", weights_only=True)
+    except pickle.UnpicklingError as e:
+        raise RuntimeError(
+            f"Refused to unpickle checkpoint '{path}': it contains object types outside the safe allowlist ({e}). "
+            "Official GPT-SoVITS checkpoints (weights, config, info) are supported; "
+            "loading SoVITS .pth files requires torch>=2.4. "
+            "Checkpoints from untrusted sources must not be loaded, or convert trusted ones to the safetensors directory format."
+        ) from e
 
 
 head2version = {
@@ -53,8 +74,8 @@ def load_sovits(sovits_path):
         bio = BytesIO()
         bio.write(data)
         bio.seek(0)
-        return torch.load(bio, map_location="cpu", weights_only=False), version
-    return torch.load(sovits_path, map_location="cpu", weights_only=False), version
+        return load_torch_checkpoint(bio, sovits_path), version
+    return load_torch_checkpoint(sovits_path, sovits_path), version
 
 def get_sovits_weights(sovits_path, tts_config: Config):
     if os.path.isdir(sovits_path):
@@ -124,7 +145,7 @@ def get_gpt_weights(gpt_path, tts_config: Config):
         t2s_model = t2s_model.to(tts_config.dtype)
         load_model(t2s_model, os.path.join(gpt_path, "model.safetensors"))
     else:
-        dict_s1 = torch.load(gpt_path, map_location="cpu", weights_only=False)
+        dict_s1 = load_torch_checkpoint(gpt_path, gpt_path)
         config = dict_s1["config"]
         
         w_key_map = [
