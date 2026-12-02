@@ -19,8 +19,14 @@ sys.modules['utils'] = utils
 # tensors and the allowlisted classes below.
 # GPT-SoVITS training scripts pickle the SoVITS config as an HParams instance under
 # the legacy module path "utils.HParams" (resolved here through the sys.modules shim).
+# The class is registered as a plain object after pinning its pickle path, so the
+# allowlist key is "utils.HParams" on every torch version that ships
+# add_safe_globals (>=2.4). The (class, "alias") tuple form is NOT used: it was only
+# added in torch 2.6, and older unpicklers read "__module__" on each entry and crash
+# with AttributeError when they hit a tuple.
+utils.HParams.__module__ = "utils"
 if hasattr(torch.serialization, "add_safe_globals"):
-    torch.serialization.add_safe_globals([(utils.HParams, "utils.HParams")])
+    torch.serialization.add_safe_globals([utils.HParams])
 
 
 def load_torch_checkpoint(src, path: str):
