@@ -6,7 +6,7 @@ import torchaudio.compliance.kaldi as Kaldi
 
 class ERes2Net:
     def __init__(self, sv_path, tts_config: Config):
-        pretrained_state = torch.load(sv_path, map_location="cpu", weights_only=False)
+        pretrained_state = torch.load(sv_path, map_location="cpu", weights_only=True)
         self.embedding_model = ERes2NetV2(baseWidth=24, scale=4, expansion=4)
         self.embedding_model.load_state_dict(pretrained_state)
         self.embedding_model.eval()
