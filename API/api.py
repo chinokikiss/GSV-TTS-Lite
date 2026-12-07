@@ -249,8 +249,8 @@ async def stream(request: StreamRequest):
 
 CUT_METHOD2MINLEN = {
     "cut0": 999,
-    "cut1": 50,
-    "cut2": 50,
+    "cut1": 40,
+    "cut2": 40,
     "cut3": 20,
     "cut4": 20,
     "cut5": 10,
