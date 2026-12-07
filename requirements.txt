@@ -6,7 +6,7 @@ sounddevice
 safetensors
 numpy
 py3langid
-pysbd
+yasbd-lib==1.0.6
 onnxruntime
 soundfile
 requests

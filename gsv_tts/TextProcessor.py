@@ -1,13 +1,14 @@
 import re
 import torch
-import pysbd
 import bisect
+
+from yasbd.utils.pysbd_adapter import Segmenter
 
 from .Config import Config
 from .LangSegment import LangSegment
 from .GPT_SoVITS.G2P import phonemes_to_ids, text_to_phonemes
 
-seg = pysbd.Segmenter()
+seg = Segmenter(language="en")
 
 
 def get_semantic_length(text, en_weight=1.75):
