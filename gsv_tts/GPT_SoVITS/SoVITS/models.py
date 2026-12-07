@@ -417,6 +417,9 @@ class SynthesizerTrn(nn.Module):
         if bucket and bucket.vits_cuda_graph is not None:
             bucket.flow_z_p_padded[..., :z_current_length].copy_(z_p)
             bucket.flow_y_mask_padded[..., :z_current_length].copy_(y_mask)
+            if z_current_length < bucket.sovits_cache:
+                # Longer chunks may have marked this shared mask's tail as valid.
+                bucket.flow_y_mask_padded[..., z_current_length:].zero_()
             bucket.flow_ge.copy_(ge)
 
             bucket.vits_cuda_graph.replay()

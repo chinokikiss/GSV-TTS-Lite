@@ -40,7 +40,6 @@ async def lifespan(app):
         use_flash_attn=config.use_flash_attn,
         use_bert=config.use_bert,
         use_jieba_fast=config.use_jieba_fast,
-        sovits_cache=[50],
     )
     default_models.update(gpt_model=tts.default_gpt_path, sovits_model=tts.default_sovits_path)
     if config.use_asr:

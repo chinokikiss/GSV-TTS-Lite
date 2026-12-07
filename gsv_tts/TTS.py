@@ -242,9 +242,9 @@ class TTS:
             )
 
             audio = audio[0, 0, :]
-            assign = self._viterbi_monotonic(attn)
-            
+
             if return_subtitles:
+                assign = self._viterbi_monotonic(attn)
                 subtitles = self._get_subtitles(word2ph, assign, speed)
 
                 if not self._check_pause(subtitles[-1]['text']):
