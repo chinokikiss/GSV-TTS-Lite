@@ -1,305 +1,167 @@
-# GSV-TTS 异步功能使用说明
+# 🎙️ GSV-TTS-Lite API 使用指南
 
-## 📊 1. 测试同步 vs 异步性能
+想把一段文本直接合成 WAV？一次生成多条台词？还是让客户端边收边播？这三种用法都可以通过 `API/api.py` 调用。
 
-运行测试脚本对比同步和异步的速度：
+## 🚀 快速开始：先合成第一句话
+
+在 **GSV-TTS-Lite 项目根目录**运行下面的命令。`--models_dir` 指向预训练模型目录，请把 `models` 换成你的实际路径。
 
 ```bash
-cd API
-python test_async_performance.py
+python -m pip install -r API/requirements.txt
+python API/api.py --models_dir models
 ```
 
-## 🔧 2. 现在有的接口
+默认端口是 **9880**。打开 [交互式接口文档](http://localhost:9880/docs) 就可以填写参数并发送请求。端口被占用时，可加 `--port 9881`。已有整合包的用户也可以直接运行现有的 API 启动脚本。
 
-### 接口一：WebUI（原来的 Gradio 界面）
-
-- **位置**：`WebUI/web.py`
-- **启动方式**：
-  ```bash
-  cd WebUI
-  python web.py
-  ```
-- **用途**：图形化界面，适合本地调试和体验
-- **特点**：同步处理，适合单用户使用
-
-### 接口二：TTS 类的 Python API
-
-- **位置**：`gsv_tts/TTS.py`
-- **新增的异步方法**：
-  1. `infer_async()` - 单个异步请求（线程安全）
-  2. `infer_batched_async()` - 批量异步请求（线程安全）
-
-### 接口三：FastAPI 服务端 API
-
-- **位置**：`API/fastapi_server_example.py`
-- **启动方式**：
-  ```bash
-  cd API
-  python fastapi_server_example.py
-  ```
-- **用途**：RESTful API 服务，适合服务端部署
-- **特点**：异步处理，支持并发请求、外链音频、自动 ASR
-
-## 💡 3. 怎么使用异步功能
-
-### 方式一：直接使用 TTS 类
+下面的 Python 示例使用项目自带的参考音频，生成的 `hello.wav` 保存在**客户端当前目录**。
 
 ```python
-import asyncio
-from gsv_tts import TTS
+from pathlib import Path
+import httpx
 
-tts = TTS(models_dir="WebUI/models")
-
-async def main():
-    # 单个异步请求
-    audio = await tts.infer_async(
-        spk_audio_path="examples/laffey.mp3",
-        prompt_audio_path="examples/AnAn.ogg",
-        prompt_audio_text="ちが……ちがう。レイア、貴様は間違っている。",
-        text="你好，这是测试。"
-    )
-    audio.save("output.wav")
-    
-    # 批量异步请求（推荐，GPU 利用率更高）
-    texts = ["第一个请求", "第二个请求", "第三个请求"]
-    audios = await tts.infer_batched_async(
-        spk_audio_paths="examples/laffey.mp3",
-        prompt_audio_paths="examples/AnAn.ogg",
-        prompt_audio_texts="ちが……ちがう。レイア、貴様は間違っている。",
-        texts=texts
-    )
-    for i, audio in enumerate(audios):
-        audio.save(f"output_{i}.wav")
-
-asyncio.run(main())
+base = "http://localhost:9880"
+response = httpx.post(f"{base}/tts", json={
+    "text": "你好，欢迎使用语音合成服务。",
+    "ref_audio_path": "examples/AnAn.ogg",
+    "prompt_text": "ちが……ちがう。レイア、貴様は間違っている。",
+}, timeout=120)
+response.raise_for_status()
+Path("hello.wav").write_bytes(response.content)
 ```
 
-### 方式二：FastAPI 服务端（推荐部署）
+## 🧭 我该用哪个接口？
 
-#### 1. 安装依赖
+| 想做什么 | 请求 | 成功时收到什么 |
+|---|---|---|
+| 直接取得音频，或接入 GPT-SoVITS API v2 客户端 | `GET /tts` 或 `POST /tts` | 音频字节，默认 WAV；也支持二进制流 |
+| 合成一段，稍后下载 | `POST /tts/single` | JSON，包含 `filename`、`audio_len`（秒）、`prompt_text_used` 和 `success` |
+| 一次合成多段，每段单独保存 | `POST /tts/batched`，别名 `POST /tts/batch` | JSON，包含 `filenames`、`count`、`prompt_text_used` 和 `success`；可选字幕 |
+| 逐块接收音频和片段信息 | `POST /tts/stream` | SSE 事件，包含音频块、采样率和时长 |
+| 下载服务端生成的 WAV | `GET /audio/{filename}` | WAV 文件，文件不存在时返回 404 |
+| 查看服务信息或接口字段 | `GET /` 或 `GET /docs` | 服务信息或交互式文档 |
 
-```bash
-cd API
-pip install -r requirements.txt
+### 🎧 参考音频怎么填？
+
+- **`/tts`** 使用 `ref_audio_path`，这段音频同时用于音色参考和提示。需要混合额外的音色参考时，用 POST JSON 传 `aux_ref_audio_paths` 列表，服务会给各段参考音频相同的权重。
+- **`/tts/single`、`/tts/batched` 和 `/tts/stream`** 分别接收 `speaker_audio`（音色参考）和 `prompt_audio`（提示音频）。两者可以使用同一个文件。`prompt_text` 填写提示音频里实际说的话，待合成的内容放在 `text` 或 `texts` 中。
+- 音频字段接受**服务端本地路径**或 **HTTP/HTTPS URL**。例如 `examples/AnAn.ogg` 会在服务端解析；传 URL 时也由服务端下载。
+- **自动识别提示词**需要安装可用的 `qwen_asr` 并以 `--use_asr` 启动。服务成功加载 Qwen3-ASR 后，`prompt_text` 可以省略或留空。默认启动方式下，请直接提供提示词。
+
+### 🎛️ 每次请求可以用不同的模型吗？
+
+可以！所有合成接口都接受可选的 `gpt_model` 和 `sovits_model`，值为服务端的权重路径。GET 使用查询参数，POST 使用 JSON 字段。下面是可以添加到合成请求中的两个字段：
+
+```json
+{
+  "gpt_model": "weights/voice_a.ckpt",
+  "sovits_model": "weights/voice_a.pth"
+}
 ```
 
-> **依赖说明**：`httpx` 用于下载外链音频。
+只传一项时，另一项使用服务当前的默认权重。两项都省略时，整次请求使用默认组合。API 负责选择路径，TTS 实例负责加载和复用权重。
 
-#### 2. 启动服务
+要为**后续请求**修改默认值，调用 `GET /set_gpt_weights` 或 `GET /set_sovits_weights`，通过查询参数 `weights_path` 指定路径。成功返回 `{"message":"success"}`。按请求指定权重不会改写默认值；切换默认权重时，已经加载的其他模型仍会驻留。
 
-```bash
-cd API
-python fastapi_server_example.py
+## 📦 批量合成：一段台词，一个文件
+
+把多段文本放进 `texts` 数组。服务把 WAV 保存到项目的 `output/`，客户端可用返回的文件名逐个下载。`/tts/batch` 与 `/tts/batched` 共用处理函数，参数和默认值完全相同。
+
+```python
+from pathlib import Path
+import httpx
+
+base = "http://localhost:9880"
+with httpx.Client(base_url=base, timeout=120) as client:
+    response = client.post("/tts/batched", json={
+        "texts": ["第一段台词，准备开始。", "第二段台词，欢迎回来。"],
+        "speaker_audio": "examples/AnAn.ogg",
+        "prompt_audio": "examples/AnAn.ogg",
+        "prompt_text": "ちが……ちがう。レイア、貴様は間違っている。",
+        "return_subtitles": True,
+    })
+    response.raise_for_status()
+    for filename in response.json()["filenames"]:
+        audio = client.get(f"/audio/{filename}")
+        audio.raise_for_status()
+        Path(filename).write_bytes(audio.content)
 ```
 
-启动成功后会显示：
+💡 只生成一个文件时，使用 `/tts/single`，并把 `texts` 数组换成 `text` 字符串。单条响应的下载字段是 `filename`。
 
-```
-🚀 正在加载 TTS 模型...
-✅ TTS 模型加载完成！
-🚀 正在加载 ASR 模型...
-✅ ASR 模型加载完成！
-INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
-```
+### 常用参数与默认值
 
-#### 3. 访问 API 文档
+| 参数 | `/tts/single` | `/tts/batched`、`/tts/stream` | 作用 |
+|---|---:|---:|---|
+| `top_k` / `top_p` | 5 / 0.9 | 15 / 1.0 | GPT 采样范围 |
+| `temperature` / `repetition_penalty` | 1.0 / 1.35 | 1.0 / 1.35 | 采样温度与重复惩罚 |
+| `noise_scale` / `speed` | 0.5 / 1.0 | 0.5 / 1.0 | 解码噪声强度与语速 |
+| `is_cut_text` / `cut_minlen` | — | true / 10 | 是否切分文本、切分的最小长度 |
+| `cut_mute` | — | 0.3 | 切句停顿基准秒数，实际时长还受标点和语速影响 |
 
-浏览器打开：`http://localhost:8000/docs`
+`return_subtitles` 是批量文件接口的选项，默认 `false`。设为 `true` 时，响应增加 `subtitles` 字段，收集带字幕的结果。
 
-#### 4. API 接口说明
+## ⚡ 流式合成：客户端怎么接？
 
-**单个 TTS 请求**：
+**`POST /tts/stream`** 接收与单条接口相同的文本和参考音频字段，返回 `text/event-stream`。默认 `stream_mode="token"`、`stream_chunk=25`、`overlap_len=5`、`boost_first_chunk=true`。按句生成可设置 `stream_mode="sentence"`。
 
-- **接口**：`POST /tts/single`
-- **请求参数**：
-  ```json
-  {
-    "text": "你好，这是测试。",
-    "speaker_audio": "examples/laffey.mp3",
+| SSE 事件 | data 中的字段 | 客户端处理 |
+|---|---|---|
+| `audio` | `audio`、`sample_rate`、`duration`、`subtitles`、`text` | 将 `audio` 做 Base64 解码，得到该片段的原始采样字节；按 `sample_rate` 播放 |
+| `done` | `total_duration` | 本次流正常结束，单位为秒 |
+| `error` | `error` | 读取推理期间的错误信息 |
+
+```python
+import base64
+import json
+import httpx
+
+with httpx.stream("POST", "http://localhost:9880/tts/stream", json={
+    "text": "边生成边接收，第一段音频到了就可以开始处理。",
+    "speaker_audio": "examples/AnAn.ogg",
     "prompt_audio": "examples/AnAn.ogg",
     "prompt_text": "ちが……ちがう。レイア、貴様は間違っている。",
-    "top_k": 5,
-    "top_p": 0.9,
-    "temperature": 1.0,
-    "repetition_penalty": 1.35,
-    "noise_scale": 0.5,
-    "speed": 1.0
-  }
-  ```
-  > **注意**：`prompt_text` 可选，如果不提供会自动使用 ASR 识别。`speaker_audio` 和 `prompt_audio` 支持本地路径或外链 URL。
-
-- **响应示例**：
-  ```json
-  {
-    "success": true,
-    "audio_len": 1.72,
-    "filename": "tts_06a1a5fc.wav",
-    "prompt_text_used": "ちが……ちがう。レイア、貴様は間違っている。"
-  }
-  ```
-
-**批量 TTS 请求**：
-
-- **接口**：`POST /tts/batch`
-- **请求参数**：
-  ```json
-  {
-    "texts": ["第一个请求", "第二个请求"],
-    "speaker_audio": "examples/laffey.mp3",
-    "prompt_audio": "examples/AnAn.ogg",
-    "prompt_text": "ちが……ちがう。レイア、貴様は間違っている。"
-  }
-  ```
-- **响应示例**：
-  ```json
-  {
-    "success": true,
-    "count": 2,
-    "filenames": ["tts_ca15dce7.wav", "tts_08c8418f.wav"],
-    "prompt_text_used": "ちが……ちがう。レイア、貴様は間違っている。"
-  }
-  ```
-
-**下载音频文件**：
-
-- **接口**：`GET /audio/{filename}`
-- **示例**：`http://localhost:8000/audio/tts_06a1a5fc.wav`
-
-## 🌐 4. 外链音频支持
-
-### 功能特性
-
-- ✅ `speaker_audio` 和 `prompt_audio` 支持本地路径或 HTTP/HTTPS URL
-- ✅ 自动下载外链音频到临时文件
-- ✅ 支持常见音频格式：mp3、wav、ogg、flac
-- ✅ `prompt_text` 参数可选，自动使用 ASR 识别
-- ✅ 响应中返回 `prompt_text_used` 字段，显示实际使用的文本
-
-### 环境变量
-
-- `USE_ASR=true`（默认）：启用 ASR 模型
-- `USE_ASR=false`：禁用 ASR 模型（需要手动提供 `prompt_text`）
-
-### 示例：使用外链音频
-
-**Python 请求示例**：
-
-```python
-import requests
-
-# 外链音频 URL
-PROMPT_AUDIO_URL = "https://example.com/prompt.mp3"
-
-response = requests.post(
-    "http://localhost:8000/tts/single",
-    json={
-        "text": "你好，这是外链音频测试。",
-        "speaker_audio": "examples/laffey.mp3",
-        "prompt_audio": PROMPT_AUDIO_URL
-        # 不需要 prompt_text，会自动 ASR 识别
-    },
-    timeout=120
-)
-
-print(response.json())
-# 输出: {"success": true, "audio_len": 4.08, "filename": "tts_xxx.wav", "prompt_text_used": "自动识别的文本"}
+}, timeout=120) as response:
+    response.raise_for_status()
+    event = None
+    for line in response.iter_lines():
+        if line.startswith("event: "):
+            event = line[7:]
+        elif line.startswith("data: "):
+            data = json.loads(line[6:])
+            if event == "audio":
+                samples = base64.b64decode(data["audio"])
+                print(f"收到 {len(samples)} 字节，采样率 {data['sample_rate']} Hz")
+            elif event == "done":
+                print(f"合成完成，共 {data['total_duration']:.2f} 秒")
+            elif event == "error":
+                raise RuntimeError(data["error"])
 ```
 
-**curl 请求示例**：
+## 🔌 已有 API v2 客户端怎么接？
 
-```bash
-curl -X POST "http://localhost:8000/tts/single" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "text": "你好，这是外链音频测试。",
-    "speaker_audio": "examples/laffey.mp3",
-    "prompt_audio": "https://example.com/prompt.mp3"
-  }'
-```
+使用 `/tts`。GET 适合单段文本与简单参数，文本列表和辅助参考音频列表用 POST JSON 更方便。
 
-### 测试脚本
+| 需要的结果 | 关键字段 | 返回形式 |
+|---|---|---|
+| 完整音频 | `text` 为字符串，`streaming_mode=false`（默认） | 一个音频响应 |
+| 二进制音频流 | `streaming_mode=true` 或 `1`、`2`、`3` | 分块返回音频；模式 1 启用首块加速，2 和 3 走同一条流式路径 |
+| 批量后合并音频 | `batch_infer=true`，`text` 可为列表 | 按顺序拼接成一个音频响应；此模式要求关闭流式 |
 
-```bash
-cd API
-python test_url_audio.py
-```
+- `media_type` 支持 `wav`（默认）、`raw`、`ogg` 和 `aac`。`raw` 为 16 位 PCM，`aac` 需要服务端能执行 `ffmpeg`。
+- `speed_factor` 控制语速，默认 `1.0`。`top_k`、`top_p`、`temperature`、`repetition_penalty` 默认分别为 `15`、`1.0`、`1.0`、`1.35`。
+- 在流式和批量模式下，`text_split_method` 支持 `cut0` 至 `cut5`，默认 `cut5`，`fragment_interval` 默认为 `0.3` 秒。流式的 `min_chunk_length` 默认 `25`，`overlap_length` 默认 `5`。
+- 💡 **兼容字段的范围**：当前实现接收 `text_lang`、`prompt_lang`、`seed`、`batch_size`、`batch_threshold`、`split_bucket`、`parallel_infer`、`sample_steps`、`super_sampling`，这些字段目前不会传入底层推理。
 
-## 📝 5. 技术细节
+## 🔍 常见问题
 
-### 线程安全
+**Q：多个 HTTP 请求同时到达，会在 GPU 上同时推理吗？**
 
-- ✅ 已添加 `threading.Lock` 确保线程安全
-- ✅ 支持多线程并发请求
-- ✅ 避免了 `LangSegment` 静态变量的竞态条件
+A：服务可以并发接收请求。同一个 TTS 实例通过锁依次执行推理。手里已有一组文本时，把它们放进一次批量请求，底层才能在同一批内组织计算。
 
-### 性能对比
+**Q：在 Python 程序里能直接用吗？**
 
-- **同步逐个处理**：串行执行，适合少量请求
-- **异步批处理**：GPU 并行处理，适合批量请求，效率更高
+A：可以。导入 `from gsv_tts import TTS`，创建实例后，单条调用 `await tts.infer_async(...)`，批量调用 `await tts.infer_batched_async(...)`，流式使用 `async for clip in tts.infer_stream_async(...):`。Python 方法使用 `spk_audio_path`、`prompt_audio_path` 等底层参数名。完整示例见[项目 README](../README.md)。
 
-## 🔍 6. 常见问题
+**Q：怎样测试自己的环境？**
 
-### Q: 为什么 `infer_async` 不是真正的并行？
-
-A: 因为 `LangSegment` 类使用了静态变量，需要加锁保证线程安全，所以实际是串行执行的。
-
-### Q: 什么时候用 `infer_batched_async`？
-
-A: 当你有多个请求要处理时，用 `infer_batched_async` 可以真正利用 GPU 并行能力，速度更快。
-
-### Q: 服务端部署推荐哪种方式？
-
-A: 推荐使用 FastAPI 示例，它提供了完整的 RESTful API 接口。
-
-### Q: FastAPI 服务启动失败怎么办？
-
-A: 检查端口是否被占用，如果 8000 端口被占用，可以修改 `fastapi_server_example.py` 中的端口号。
-
-### Q: 如何修改 FastAPI 端口？
-
-A: 在 `fastapi_server_example.py` 中修改：
-
-```python
-uvicorn.run(app, host="0.0.0.0", port=8001)  # 改为其他端口
-```
-
-### Q: 外链音频下载失败怎么办？
-
-A: 检查 URL 是否可访问，确保网络连接正常。`httpx` 默认超时为 60 秒。
-
-### Q: ASR 识别不准确怎么办？
-
-A: 可以手动提供 `prompt_text` 参数，或者确保 `prompt_audio` 音质清晰。
-
-## 🎯 7. 最佳实践
-
-1. **服务端部署**：使用 FastAPI 示例，提供 RESTful API
-2. **批量处理**：尽量使用 `infer_batched_async` 提高 GPU 利用率
-3. **预热模型**：在服务启动时预热模型，避免首次请求延迟
-4. **错误处理**：在生产环境中添加适当的错误处理
-5. **端口管理**：确保端口不被占用，必要时修改端口号
-6. **外链音频**：确保 URL 可访问，建议使用 CDN 加速
-
-## 🚀 8. 快速开始
-
-### 最简单的使用方式（FastAPI）
-
-```bash
-# 1. 安装依赖
-cd API
-pip install -r requirements.txt
-
-# 2. 启动服务
-python fastapi_server_example.py
-
-# 3. 打开浏览器访问 API 文档
-# http://localhost:8000/docs
-
-# 4. 测试性能
-python test_async_performance.py
-
-# 5. 测试外链音频
-python test_url_audio.py
-```
-
-**推荐**：部署到服务端时使用 FastAPI 示例或 TTS 类的 `infer_async()` 方法！
+A：`python API/test_async_performance.py` 用于比较同步、异步与批量推理，运行前核对脚本的模型目录和参考音频。`python API/test_url_audio.py` 用于测试 HTTP 外链音频，先启动服务，再把脚本中的音频地址换成可访问的资源。图形化试听也可以使用项目的 [WebUI](../WebUI/web.py)。

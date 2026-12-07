@@ -11,10 +11,10 @@ print("=" * 60)
 print(f"\n外链 prompt_audio: {PROMPT_AUDIO_URL}")
 print(f"本地 speaker_audio: {SPEAKER_AUDIO}")
 
-print("\n发送请求到 http://localhost:8000/tts/single ...")
+print("\n发送请求到 http://localhost:9880/tts/single ...")
 
 response = requests.post(
-    "http://localhost:8000/tts/single",
+    "http://localhost:9880/tts/single",
     json={
         "text": "你好，这是外链音频测试。",
         "speaker_audio": SPEAKER_AUDIO,
@@ -33,6 +33,6 @@ if response.status_code == 200:
         print(f"   音频时长: {data.get('audio_len')}秒")
         print(f"   文件名: {data.get('filename')}")
         print(f"   ASR识别文本: {data.get('prompt_text_used')}")
-        print(f"   下载地址: http://localhost:8000/audio/{data.get('filename')}")
+        print(f"   下载地址: http://localhost:9880/audio/{data.get('filename')}")
 else:
     print(f"\n❌ 失败: {response.text}")
