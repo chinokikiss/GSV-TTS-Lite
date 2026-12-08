@@ -44,7 +44,7 @@ Path("hello.wav").write_bytes(response.content)
 
 - **`/tts`** 使用 `ref_audio_path`，这段音频同时用于音色参考和提示。需要混合额外的音色参考时，用 POST JSON 传 `aux_ref_audio_paths` 列表，服务会给各段参考音频相同的权重。
 - **`/tts/single`、`/tts/batched` 和 `/tts/stream`** 分别接收 `speaker_audio`（音色参考）和 `prompt_audio`（提示音频）。两者可以使用同一个文件。`prompt_text` 填写提示音频里实际说的话，待合成的内容放在 `text` 或 `texts` 中。
-- 音频字段接受**服务端本地路径**或 **HTTP/HTTPS URL**。例如 `examples/AnAn.ogg` 会在服务端解析；传 URL 时也由服务端下载。
+- 音频字段仅接受服务端本地文件路径。`/tts` 的相对路径从服务启动目录解析，其余合成接口优先从 Lite 项目根目录解析。
 - **自动识别提示词**需要安装可用的 `qwen_asr` 并以 `--use_asr` 启动。服务成功加载 Qwen3-ASR 后，`prompt_text` 可以省略或留空。默认启动方式下，请直接提供提示词。
 
 ### 🎛️ 每次请求可以用不同的模型吗？
@@ -60,7 +60,7 @@ Path("hello.wav").write_bytes(response.content)
 
 只传一项时，另一项使用服务当前的默认权重。两项都省略时，整次请求使用默认组合。API 负责选择路径，TTS 实例负责加载和复用权重。
 
-要为**后续请求**修改默认值，调用 `GET /set_gpt_weights` 或 `GET /set_sovits_weights`，通过查询参数 `weights_path` 指定路径。成功返回 `{"message":"success"}`。按请求指定权重不会改写默认值；切换默认权重时，已经加载的其他模型仍会驻留。
+要为**后续请求**修改默认值，调用 `GET /set_gpt_weights` 或 `GET /set_sovits_weights`，通过查询参数 `weights_path` 指定路径。成功返回 `{"message":"success"}`。按请求指定权重不会改写默认值。切换接口和合成请求共用模型缓存，默认权重被淘汰后，下次用到时会重新加载。
 
 ## 📦 批量合成：一段台词，一个文件
 
@@ -147,7 +147,7 @@ with httpx.stream("POST", "http://localhost:9880/tts/stream", json={
 | 二进制音频流 | `streaming_mode=true` 或 `1`、`2`、`3` | 分块返回音频；模式 1 启用首块加速，2 和 3 走同一条流式路径 |
 | 批量后合并音频 | `batch_infer=true`，`text` 可为列表 | 按顺序拼接成一个音频响应；此模式要求关闭流式 |
 
-- `media_type` 支持 `wav`（默认）、`raw`、`ogg` 和 `aac`。`raw` 为 16 位 PCM，`aac` 需要服务端能执行 `ffmpeg`。
+- `media_type` 支持 `wav`（默认）、`raw`、`ogg` 和 `aac`。`raw` 为 16 位 PCM。流式 OGG 和 AAC 由 PyAV 连续编码。
 - `speed_factor` 控制语速，默认 `1.0`。`top_k`、`top_p`、`temperature`、`repetition_penalty` 默认分别为 `15`、`1.0`、`1.0`、`1.35`。
 - 在流式和批量模式下，`text_split_method` 支持 `cut0` 至 `cut5`，默认 `cut5`，`fragment_interval` 默认为 `0.3` 秒。流式的 `min_chunk_length` 默认 `25`，`overlap_length` 默认 `5`。
 - 💡 **兼容字段的范围**：当前实现接收 `text_lang`、`prompt_lang`、`seed`、`batch_size`、`batch_threshold`、`split_bucket`、`parallel_infer`、`sample_steps`、`super_sampling`，这些字段目前不会传入底层推理。
@@ -164,4 +164,4 @@ A：可以。导入 `from gsv_tts import TTS`，创建实例后，单条调用 `
 
 **Q：怎样测试自己的环境？**
 
-A：`python API/test_async_performance.py` 用于比较同步、异步与批量推理，运行前核对脚本的模型目录和参考音频。`python API/test_url_audio.py` 用于测试 HTTP 外链音频，先启动服务，再把脚本中的音频地址换成可访问的资源。图形化试听也可以使用项目的 [WebUI](../WebUI/web.py)。
+A：`python API/test_async_performance.py` 用于比较同步、异步与批量推理，运行前核对脚本的模型目录和参考音频。图形化试听也可以使用项目的 [WebUI](../WebUI/web.py)。

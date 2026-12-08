@@ -1,25 +1,12 @@
 import asyncio
-import subprocess
-import uuid
-import wave
+import struct
 from io import BytesIO
+from itertools import chain
 
-import httpx
+import av
 import numpy as np
 import soundfile as sf
 from fastapi import HTTPException
-
-
-async def prepare_audio(path, directory, project_root):
-    if not path.startswith(("http://", "https://")):
-        local = project_root / path
-        return str(local) if local.exists() else path
-    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
-        response = await client.get(path)
-        response.raise_for_status()
-    target = directory / uuid.uuid4().hex
-    target.write_bytes(response.content)
-    return str(target)
 
 
 async def prompt_transcript(text, audio, asr):
@@ -43,39 +30,86 @@ def pack_audio(data, rate, media_type):
         sf.write(buffer, audio, rate, format=media_type)
         return buffer.getvalue()
 
+    if media_type == "aac":
+        return b"".join(encode_compressed((audio,), rate, media_type))
     if audio.dtype != np.int16:
         audio = (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16)
-    pcm = audio.tobytes()
-    if media_type == "raw":
-        return pcm
-    command = [
-        "ffmpeg",
-        "-f",
-        "s16le",
-        "-ar",
-        str(rate),
-        "-ac",
-        "1",
-        "-i",
-        "pipe:0",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-vn",
-        "-f",
-        "adts",
-        "pipe:1",
-    ]
-    return subprocess.run(command, input=pcm, capture_output=True, check=True).stdout
+    return audio.tobytes()
 
 
-def wave_header_chunk(frame_input=b"", channels=1, sample_width=2, sample_rate=32000):
-    wav_buf = BytesIO()
-    with wave.open(wav_buf, "wb") as vfout:
-        vfout.setnchannels(channels)
-        vfout.setsampwidth(sample_width)
-        vfout.setframerate(sample_rate)
-        vfout.writeframes(frame_input)
-    wav_buf.seek(0)
-    return wav_buf.read()
+class EncoderOutput:
+    """Non-seekable output so the muxer can only append to the HTTP stream."""
+
+    def __init__(self):
+        self.pending = bytearray()
+
+    def write(self, data):
+        self.pending.extend(data)
+        return len(data)
+
+    def drain(self):
+        data = bytes(self.pending)
+        self.pending.clear()
+        return data
+
+
+def encode_compressed(blocks, rate, media_type):
+    output = EncoderOutput()
+    is_ogg = media_type == "ogg"
+    with av.open(
+        output, "w",
+        format="ogg" if is_ogg else "adts",
+        options={"page_duration": "20000"} if is_ogg else {},
+    ) as container:
+        stream = container.add_stream("libvorbis" if is_ogg else "aac", rate=rate)
+        stream.layout = "mono"
+        if not is_ogg:
+            stream.bit_rate = 192000
+        position = 0
+        for block in blocks:
+            samples = np.asarray(block)
+            if not samples.size:
+                continue
+            if samples.dtype == np.int16:
+                samples = samples.astype(np.float32) / 32768
+            samples = np.ascontiguousarray(samples, dtype=np.float32).reshape(1, -1)
+            frame = av.AudioFrame.from_ndarray(samples, format="fltp", layout="mono")
+            frame.sample_rate = rate
+            frame.pts = position
+            position += frame.samples
+            for packet in stream.encode(frame):
+                container.mux(packet)
+            if output.pending:
+                yield output.drain()
+        for packet in stream.encode(None):
+            container.mux(packet)
+    if output.pending:
+        yield output.drain()
+
+
+def encode_clips(clips, media_type):
+    first = next((clip for clip in clips if clip.audio_data.size), None)
+    if first is None:
+        return
+    rate = first.samplerate
+    blocks = chain((first.audio_data,), (clip.audio_data for clip in clips))
+    if media_type in ("ogg", "aac"):
+        yield from encode_compressed(blocks, rate, media_type)
+    else:
+        for index, block in enumerate(blocks):
+            pcm = pack_audio(block, rate, "raw")
+            if index == 0 and media_type == "wav":
+                pcm = wave_header_chunk(rate) + pcm
+            if pcm:
+                yield pcm
+
+
+def wave_header_chunk(sample_rate):
+    # Lengths are unknown until the HTTP stream ends. PCM is mono, 16-bit.
+    unknown_size = 0xFFFFFFFF
+    pcm_format = struct.pack("<HHIIHH", 1, 1, sample_rate, sample_rate * 2, 2, 16)
+    return (
+        b"RIFF" + struct.pack("<I", unknown_size) + b"WAVE"
+        + b"fmt " + struct.pack("<I", len(pcm_format)) + pcm_format
+        + b"data" + struct.pack("<I", unknown_size)
+    )
