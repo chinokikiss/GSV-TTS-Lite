@@ -136,16 +136,17 @@ class Gpt:
         self.config = config
 
 def get_gpt_weights(gpt_path, tts_config: Config):
+    if tts_config.use_flash_attn:
+        from .GPT_SoVITS.GPT.t2s_model_flash_attn import Text2SemanticDecoder as decoder_class
+    else:
+        decoder_class = Text2SemanticDecoder
+
     if os.path.isdir(gpt_path):
         with open(os.path.join(gpt_path, "config.json"), "r") as f:
             config = json.load(f)
 
         with torch.device("meta"):
-            if tts_config.use_flash_attn:
-                from .GPT_SoVITS.GPT.t2s_model_flash_attn import Text2SemanticDecoder as Text2SemanticDecoder_flash_attn
-                t2s_model = Text2SemanticDecoder_flash_attn(config)
-            else:
-                t2s_model = Text2SemanticDecoder(config)
+            t2s_model = decoder_class(config, use_torch_compile=tts_config.use_torch_compile)
         
         t2s_model = t2s_model.to_empty(device=tts_config.device)
         t2s_model = t2s_model.to(tts_config.dtype)
@@ -180,11 +181,7 @@ def get_gpt_weights(gpt_path, tts_config: Config):
             for k, v in dict_s1["weight"].items()
         }
 
-        if tts_config.use_flash_attn:
-            from .GPT_SoVITS.GPT.t2s_model_flash_attn import Text2SemanticDecoder as Text2SemanticDecoder_flash_attn
-            t2s_model = Text2SemanticDecoder_flash_attn(config)
-        else:
-            t2s_model = Text2SemanticDecoder(config)
+        t2s_model = decoder_class(config, use_torch_compile=tts_config.use_torch_compile)
         
         t2s_model.load_state_dict(dict_s1["weight"])
         t2s_model = t2s_model.to(tts_config.device, tts_config.dtype)

@@ -9,12 +9,12 @@ from ...Config import SDPBACKEND
 from tqdm import tqdm
 
 from .batched_inference import BatchedInference, select_bucket
-from .utils import sample
+from .utils import compiled_post_attention, post_attention, sample
 from .embedding import SinePositionalEmbedding, TokenEmbedding
 
 
 class T2SBlock(nn.Module):
-    def __init__(self, hidden_dim, num_heads, mlp_ratio=4):
+    def __init__(self, hidden_dim, num_heads, mlp_ratio=4, *, use_torch_compile=False):
         super().__init__()
         self.num_heads = num_heads
         self.hidden_dim = hidden_dim
@@ -30,6 +30,7 @@ class T2SBlock(nn.Module):
             nn.ReLU(inplace=True),
             nn.Linear(hidden_dim * mlp_ratio, hidden_dim)
         )
+        self.decode_post_attention = compiled_post_attention() if use_torch_compile else post_attention
     
     def process_prompt(
         self,
@@ -52,17 +53,7 @@ class T2SBlock(nn.Module):
             x = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask)
 
         x = x.transpose(1, 2).view(B, L, self.hidden_dim)
-        x = self.out_proj(x)
-        
-        x = residual + x
-        x = self.norm1(x)
-        
-        residual = x
-        x = self.mlp(x)
-        x = residual + x
-        x = self.norm2(x)
-        
-        return x
+        return post_attention(self, x, residual)
 
     def decode_next_token(
         self,
@@ -91,17 +82,7 @@ class T2SBlock(nn.Module):
         )
 
         x = x.view(B, L, self.hidden_dim)
-        x = self.out_proj(x)
-        
-        x = residual + x
-        x = self.norm1(x)
-        
-        residual = x
-        x = self.mlp(x)
-        x = residual + x
-        x = self.norm2(x)
-        
-        return x
+        return self.decode_post_attention(self, x, residual)
 
 
 class T2STransformer(nn.Module):
@@ -152,7 +133,7 @@ class Bucket:
     batch_size: int = None
 
 class Text2SemanticDecoder(BatchedInference, nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, *, use_torch_compile=False):
         super(Text2SemanticDecoder, self).__init__()
         self.model_dim = config["model"]["hidden_dim"]
         self.embedding_dim = config["model"]["embedding_dim"]
@@ -196,6 +177,7 @@ class Text2SemanticDecoder(BatchedInference, nn.Module):
             block = T2SBlock(
                 self.model_dim,
                 self.num_head,
+                use_torch_compile=use_torch_compile,
             )
             blocks.append(block)
 
@@ -264,7 +246,7 @@ class Text2SemanticDecoder(BatchedInference, nn.Module):
                     # 预热运行
                     for _ in range(3):
                         self.t2s_transformer.decode_next_token(
-                            bucket.graph_xy_pos, bucket.k_cache, bucket.v_cache, bucket.kv_cache_len
+                            bucket.graph_xy_pos, bucket.k_cache, bucket.v_cache, bucket.kv_cache_len,
                         )
 
                     bucket.kv_cache_len.fill_(0)
@@ -275,7 +257,7 @@ class Text2SemanticDecoder(BatchedInference, nn.Module):
                         bucket.cuda_graph = torch.cuda.CUDAGraph()
                         with torch.cuda.graph(bucket.cuda_graph):
                             bucket.graph_xy_dec = self.t2s_transformer.decode_next_token(
-                                bucket.graph_xy_pos, bucket.k_cache, bucket.v_cache, bucket.kv_cache_len
+                                bucket.graph_xy_pos, bucket.k_cache, bucket.v_cache, bucket.kv_cache_len,
                             )
 
                     self.cuda_graph_buckets[batch_size][i] = bucket

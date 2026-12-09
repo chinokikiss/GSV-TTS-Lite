@@ -48,6 +48,7 @@ class TTS:
         use_jieba_fast: bool = False,
         always_load_cnhubert: bool = False,
         always_load_sv: bool = False,
+        use_torch_compile: bool = False,
     ):
         """
         Initializes GSV TTS engine.
@@ -59,6 +60,7 @@ class TTS:
             device (str): The device to run the model on.
             dtype (str): The data type for model inference (e.g., "float16", "float32").
             use_flash_attn (bool): Whether to enable Flash Attention for faster inference.
+            use_torch_compile (bool): Compile post-attention operations in GPT token decoding.
             use_bert (bool): Whether to use BERT for enhanced Chinese semantic understanding. If True, BERT is loaded at initialization.
             use_jieba_fast (bool): Whether to use jieba-fast for faster Chinese text segmentation. `jieba-fast` needs to be installed.
             always_load_cnhubert (bool): Whether to keep the CNHubert model loaded in VRAM. Set to True to accelerate Voice Conversion.
@@ -94,6 +96,7 @@ class TTS:
                 use_flash_attn = False
                 logging.error("Flash attention is not available!")
         self.tts_config.use_flash_attn = use_flash_attn
+        self.tts_config.use_torch_compile = use_torch_compile
         self.tts_config.gpt_cache = gpt_cache
         self.tts_config.sovits_cache = sovits_cache
 

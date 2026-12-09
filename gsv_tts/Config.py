@@ -121,6 +121,7 @@ class Config:
         self.device = device
 
         self.use_flash_attn = True
+        self.use_torch_compile = False
 
         self.gpt_cache = None
         self.sovits_cache = None

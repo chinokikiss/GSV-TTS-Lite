@@ -1,5 +1,23 @@
-import torch
+from functools import cache
 from typing import Optional, Tuple
+
+import torch
+
+
+def post_attention(block, attention, residual):
+    x = block.norm1(residual + block.out_proj(attention))
+    return block.norm2(x + block.mlp(x))
+
+
+@cache
+def compiled_post_attention():
+    # The decoder captures the complete token step in its own CUDA graph.
+    return torch.compile(
+        post_attention,
+        fullgraph=True,
+        dynamic=False,
+        options={"triton.cudagraphs": False, "max_autotune": True, "coordinate_descent_tuning": True},
+    )
 
 
 def multinomial_sample_one_no_sync(
