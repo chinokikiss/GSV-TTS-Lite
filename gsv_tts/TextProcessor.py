@@ -24,18 +24,18 @@ def cut_text(text, cut_minlen=10):
             sentences[0] = '\n'+sentences[0]
         else:
             break
-    
+
     text_cuts = []
     punds_pattern = r'([，,；;：:、~・…]+|[\.。]{2,})'
 
     clauses = []
     for sentence in sentences:
         parts = re.split(punds_pattern, sentence)
-        
+
         for i in range(0, len(parts)-1, 2):
             clause = parts[i] + parts[i+1]
             clauses.append(clause)
-        
+
         if len(parts) % 2 != 0 and parts[-1]:
             clauses.append(parts[-1])
 
@@ -45,7 +45,7 @@ def cut_text(text, cut_minlen=10):
         if get_semantic_length(current_segment) >= cut_minlen:
             text_cuts.append(current_segment)
             current_segment = ""
-    
+
     if current_segment:
         if text_cuts:
             text_cuts[-1] += current_segment
@@ -118,7 +118,7 @@ def get_phones_and_bert(texts, tts_config: Config, languages):
                 batch_bert[-1].append(None)
             else:
                 batch_bert[-1].append(torch.zeros((len(phones), 1024), dtype=tts_config.dtype, device=tts_config.device))
-                
+
             phones_list.append(phones)
             norm_text_list.append(norm_text)
 
@@ -128,12 +128,12 @@ def get_phones_and_bert(texts, tts_config: Config, languages):
         batch_phones.append(phones)
         batch_word2ph.append(word2ph)
         batch_norm_text.append(norm_text)
-    
+
     if bert_tasks["word2ph"]:
         berts = tts_config.cnroberta(bert_tasks["word2ph"])
         for (i, j), bert in zip(bert_tasks["pos"], berts):
             batch_bert[i][j] = bert
-    
+
     processed_batch_bert = []
     for bert_tensors in batch_bert:
         processed_batch_bert.append(torch.cat(bert_tensors))
@@ -151,15 +151,15 @@ def split_text(text):
 def LIS_mapping(norm_split_orig_idx):
     dp = []
     trace = [[] for _ in range(len(norm_split_orig_idx))]
-    
+
     for i, candidates in enumerate(norm_split_orig_idx):
         current_updates = []
-        
+
         for val in candidates:
             idx = bisect.bisect_left(dp, val)
             current_updates.append((idx, val))
             trace[i].append((val, idx + 1))
-        
+
         for idx, val in current_updates:
             if idx < len(dp):
                 dp[idx] = min(dp[idx], val)
@@ -171,10 +171,10 @@ def LIS_mapping(norm_split_orig_idx):
         return [-1] * len(norm_split_orig_idx)
 
     result = [-1] * len(norm_split_orig_idx)
-    
+
     current_len = max_len
     last_val = float('inf')
-    
+
     for i in range(len(norm_split_orig_idx) - 1, -1, -1):
         candidates_with_len = [item for item in trace[i] if item[1] == current_len]
         candidates_with_len.sort(key=lambda x: x[0], reverse=True)
@@ -191,17 +191,17 @@ def linear_interpolate(indices):
     n = len(indices)
     result = list(indices)
     valid_points = [(i, val) for i, val in enumerate(result) if val != -1]
-    
-    if not valid_points: return result 
+
+    if not valid_points: return result
 
     first_idx, first_val = valid_points[0]
-    
+
     if first_idx > 0:
         start_val = 0
         val_diff = first_val - start_val
         steps = first_idx
         for i in range(first_idx):
-            interpolated_val = start_val + (val_diff / steps) * i 
+            interpolated_val = start_val + (val_diff / steps) * i
             result[i] = int(round(interpolated_val))
 
     for k in range(len(valid_points) - 1):
@@ -229,7 +229,7 @@ def sub2text_index(subtitles, norm_text: str, orig_text: str):
 
     orig_split_text = split_text(orig_text)
     norm_split_text = split_text(norm_text)
-    
+
     norm_split_orig_idx = []
     for t1 in norm_split_text:
         indices = [i for i, t2 in enumerate(orig_split_text) if t2 == t1]
@@ -244,12 +244,12 @@ def sub2text_index(subtitles, norm_text: str, orig_text: str):
         else:
             last_i = sum([len(t) for t in orig_split_text[:idx]])
             norm_orig_idx += list(range(last_i, last_i+len(norm_split_text[i])))
-    
+
     norm_orig_idx = linear_interpolate(norm_orig_idx)
-    
+
     for i, norm_idx in enumerate(sub_norm_idx):
         orig_idx_start, orig_idx_end = norm_orig_idx[norm_idx["start"]], norm_orig_idx[norm_idx["end"]]
         subtitles[i]["orig_idx_start"] = orig_idx_start
         subtitles[i]["orig_idx_end"] = orig_idx_end + 1
-    
+
     return subtitles

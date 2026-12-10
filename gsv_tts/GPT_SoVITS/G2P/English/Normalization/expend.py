@@ -281,7 +281,7 @@ def normalize(text):
     """
 
     text = re.sub(_ordinal_number_re, _convert_ordinal, text)
-    
+
     # 处理数学运算
     while RE_ASMD.search(text):
         text = RE_ASMD.sub(replace_asmd, text)

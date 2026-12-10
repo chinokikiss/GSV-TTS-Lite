@@ -32,7 +32,7 @@ class ChineseG2P:
         self.tone_modifier = ToneSandhi()
 
         self.must_erhua = {"小院儿", "胡同儿", "范儿", "老汉儿", "撒欢儿", "寻老礼儿", "妥妥儿", "媳妇儿"}
-        
+
         self.not_erhua = {
             "虐儿",
             "为儿",
@@ -213,12 +213,12 @@ class ChineseG2P:
         tx = TextNormalizer()
         sentences = tx.normalize(text)
         text = "".join(sentences)
-        
+
         text = re.sub(f"[^\u4e00-\u9fa5{escaped_pause}]", '', text) # 匹配 非汉字、非允许标点 的所有字符并替换为空
-        
+
         text = text.replace("嗯", "恩").replace("呣", "母")
         return text
-    
+
     def g2p(self, text):
         pattern = r"(?<=[{0}])\s*".format("".join(pause_map.keys()))
         sentences = [i for i in re.split(pattern, text) if i.strip() != ""]

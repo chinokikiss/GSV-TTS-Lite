@@ -20,7 +20,7 @@ class MRTE(nn.Module):
     def forward(self, ssl_enc, ssl_mask, text, text_mask, ge=None, slice_indices=None):
         if ge == None:
             ge = 0
-        
+
         if slice_indices is None:
             attn_mask = text_mask.unsqueeze(2) * ssl_mask.unsqueeze(-1)
         else:

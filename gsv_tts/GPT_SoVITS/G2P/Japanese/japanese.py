@@ -39,14 +39,14 @@ class JapaneseG2P:
         for regex, replacement in self._symbols_to_japanese:
             text = re.sub(regex, replacement, text)
         return text
-    
+
     # Copied from espnet https://github.com/espnet/espnet/blob/master/espnet2/text/phoneme_tokenizer.py
     def _numeric_feature_by_regex(self, regex, s):
         match = re.search(regex, s)
         if match is None:
             return -50
         return int(match.group(1))
-    
+
     def pyopenjtalk_g2p_prosody(self, text, word2ph, drop_unvoiced_vowels=True):
         features = pyopenjtalk.run_frontend(text)
         labels = pyopenjtalk.make_label(features)
@@ -76,7 +76,7 @@ class JapaneseG2P:
         for n in range(N):
             lab_curr = labels[n]
             p3 = re.search(r"\-(.*?)\+", lab_curr).group(1)
-            
+
             if drop_unvoiced_vowels and p3 in "AEIOU":
                 p3 = p3.lower()
 
@@ -94,7 +94,7 @@ class JapaneseG2P:
                     prosody_mark = "]"
                 elif a2 == 1 and a2_next == 2:
                     prosody_mark = "["
-                
+
                 if prosody_mark is not None:
                     node_phone_counts[node_idx] += 1
 
@@ -102,7 +102,7 @@ class JapaneseG2P:
             is_sentence_boundary_sil = False
 
             if p3 == "sil":
-                if n == 0: 
+                if n == 0:
                     res_p = "^"
                     is_sentence_boundary_sil = True # 句首静音不计入词的发音配额
                 elif n == N - 1:
@@ -118,7 +118,7 @@ class JapaneseG2P:
 
             if res_p:
                 phones.append(res_p)
-                
+
                 # 如果是句首句尾将要被裁掉的 sil，就不算进词汇的音素数量里
                 if not is_sentence_boundary_sil:
                     node_phone_counts[node_idx] += 1
@@ -128,17 +128,17 @@ class JapaneseG2P:
                     while node_idx < len(features) - 1 and current_base_consumed >= expected_base_counts[node_idx]:
                         current_base_consumed -= expected_base_counts[node_idx] # 清空已用配额
                         node_idx += 1 # 指针推向下个词
-            
+
             if prosody_mark:
                 phones.append(prosody_mark)
 
         for i, node in enumerate(features):
             surface = node['string']
             if node['pron'] == 'IDLE': continue
-            
+
             total_ph_count = node_phone_counts[i]
             num_chars = len(surface)
-            
+
             if num_chars <= 1:
                 word2ph["word"].append(surface)
                 word2ph["ph"].append(total_ph_count)
@@ -151,7 +151,7 @@ class JapaneseG2P:
                     word2ph["ph"].append(avg_ph + 1 if j < remainder else avg_ph)
 
         return phones, word2ph
-    
+
     def preprocess_jap(self, text, with_prosody=False):
         """Reference https://r9y9.github.io/ttslearn/latest/notebooks/ch10_Recipe-Tacotron.html"""
         text = self.symbols_to_japanese(text)
@@ -177,7 +177,7 @@ class JapaneseG2P:
                 text += [marks[i].replace(" ", "")]
                 word2ph["word"].append(marks[i])
                 word2ph["ph"].append(1)
-                
+
         return text, word2ph
 
     def g2p(self, norm_text, with_prosody=True):

@@ -31,9 +31,9 @@ class AudioQueue:
     def put(self, data):
         if data.ndim == 1:
             data = data.reshape(-1, 1)
-        
+
         self.q.put(data)
-        
+
         if self.t is None or not self.t.is_alive():
             self.playback_finished.clear()
             self.t = threading.Thread(target=self._run_playback, daemon=True)
@@ -44,7 +44,7 @@ class AudioQueue:
             data = self.q.get()
             if self.stream:
                 self.stream.write(data)
-        
+
         self.playback_finished.set()
 
     def stop(self):
@@ -57,7 +57,7 @@ class AudioQueue:
         if self.stream:
             self.stream.stop()
             self.stream.start()
-        
+
         self.playback_finished.set()
 
     def wait(self):
@@ -75,7 +75,7 @@ class AudioClip:
         self.audio_len_s = audio_len_s
         self.subtitles = subtitles
         self.orig_text = orig_text
-    
+
     def play(self, volume: float = 1.0):
         """
         Adds the audio data to the playback queue for sequential output.
@@ -86,7 +86,7 @@ class AudioClip:
             self.audio_data = np.clip(self.audio_data, -1.0, 1.0)
 
         self.audio_queue.put(self.audio_data)
-    
+
     def save(self, save_path: str, is_save_subtitles: bool = False):
         """
         Saves the audio data to a file and optionally exports subtitles as a JSON file.

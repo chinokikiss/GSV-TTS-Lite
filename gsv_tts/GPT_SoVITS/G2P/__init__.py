@@ -34,7 +34,7 @@ def text_to_phonemes(text, language):
 
         phones, word2ph = global_config.japanese_g2p.g2p(text)
         norm_text = "".join(word2ph["word"])
-    
+
     else:
         from .English import EnglishG2P
 
@@ -43,14 +43,14 @@ def text_to_phonemes(text, language):
 
         norm_text = global_config.english_g2p.text_normalize(text)
         phones, word2ph = global_config.english_g2p.g2p(norm_text)
-    
+
     assert len(phones) == sum(word2ph["ph"]), f"length mismatch: The length of phones is {len(phones)}, while the total of word2ph is {sum(word2ph['ph'])}"
-    
+
     # 替换停顿符
     for i, ph in enumerate(phones):
         if ph in Pause.pause_map.keys():
             phones[i] = Pause.pause_map[ph]
-    
+
     phones = ["UNK" if ph not in Symbols.symbols else ph for ph in phones]
 
     dup_indices = []
@@ -68,10 +68,10 @@ def text_to_phonemes(text, language):
             if phones[ph_idx] == "UNK" or ph_idx in dup_indices:
                 del_count += 1
                 phones.pop(ph_idx)
-        
+
         word2ph["ph"][w_idx] -= del_count
         if word2ph["ph"][w_idx] == 0:
             word2ph["ph"].pop(w_idx)
             word2ph["word"].pop(w_idx)
-    
+
     return phones, word2ph, norm_text

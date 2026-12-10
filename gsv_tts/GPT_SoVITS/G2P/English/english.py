@@ -209,7 +209,7 @@ class EnglishG2P(G2p):
 
         # 可以分词的递归处理
         return [phone for comp in comps for phone in self.qryword(comp)]
-    
+
     def text_normalize(self, text):
         text = unicode(text)
         text = normalize(text)
@@ -218,7 +218,7 @@ class EnglishG2P(G2p):
         text = re.sub(r'\s+', ' ', text) # 将多个空格合并为一个
 
         return text
-    
+
     def g2p(self, text):
         # g2p_en 整段推理，剔除不存在的arpa返回
         phone_list, word2ph = self._g2p(text)
