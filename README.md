@@ -424,6 +424,23 @@ Runtime 内部模块集中在 `gsv_tts/runtime/`：
 
 优化运行时不要求额外安装缓存、异步或 JSON 第三方库。`flash-attn` 与 `kitchen` / `comfy_kitchen` 均为可选后端，不属于基础依赖；如需使用，请按目标平台单独安装。PyTorch 也应根据 CUDA、MPS 或 CPU 环境，按照上方安装说明单独安装。
 
+## Triton 转置卷积实验
+
+`K=2×stride` 的 CUDA 推理算子位于 `gsv_tts.GPT_SoVITS.SoVITS.module.conv_transpose`，支持 FP16/FP32、任意合法 padding、非二次幂 stride，以及可选前置 LeakyReLU 融合：
+
+```python
+from gsv_tts.GPT_SoVITS.SoVITS.module.conv_transpose import TritonConvTranspose1d
+
+up = TritonConvTranspose1d.from_torch(conv, fuse_pre_lrelu=True)
+y = up(x)
+```
+
+融合模式接收未经激活的 `x`；直接替换原 `Generator.ups` 并保留原 forward 时，使用默认的 `fuse_pre_lrelu=False`。权重先移除 weight norm，仅支持 `groups=1`、`dilation=1`、`output_padding=0`。Triton 延迟导入，作为可选算子使用；新 shape 应先预热，再捕获 CUDA Graph。
+
+`variant="combined"` 合并两拍 GEMM，`split_k=2/4` 可用于短 chunk，`layout="nlc"` 使用 `[B,L,C]` 输入/输出。NLC 的布局转换成本需要由调用方计入。算子使用 FP32 累加，FP32 输入采用 IEEE dot；归约顺序可能与 cuDNN 不同，因此没有默认替换 vocoder。
+
+独立实验：`python tests/bench_conv_transpose.py --seconds 1 3 10 --repeats 24`；结果包含逐层性能、NLC 转换开销、完整 vocoder 性能及波形误差。运行 `python tests/report_conv_transpose.py` 生成报告。
+
 ## Flash Attn
 如果你追求**更低的延迟**和**更高的吞吐量**，强烈建议开启 `Flash Attention` 支持。
 由于该库对编译环境有特定要求，请根据你的系统手动安装：
