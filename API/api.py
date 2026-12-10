@@ -55,6 +55,7 @@ async def lifespan(app):
     tts = TTS(
         models_dir=str(models_dir),
         use_flash_attn=config.use_flash_attn,
+        use_torch_compile=config.use_torch_compile,
         use_bert=config.use_bert,
         use_jieba_fast=config.use_jieba_fast,
     )
@@ -436,6 +437,7 @@ def arguments():
         action="store_true",
     )
     parser.add_argument("--use_flash_attn", action="store_true")
+    parser.add_argument("--use_torch_compile", action="store_true")
     parser.add_argument("--use_bert", action="store_true")
     parser.add_argument("--use_jieba_fast", action="store_true")
     return parser
