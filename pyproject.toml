@@ -16,6 +16,8 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
 ]
+# Install PyTorch separately using the platform-specific instructions in README.md.
+# flash-attn and kitchen/comfy_kitchen are optional runtime backends, not hard dependencies.
 dependencies = [
     "einops",
     "tqdm",
@@ -26,7 +28,6 @@ dependencies = [
     "numpy",
     "py3langid",
     "yasbd-lib==1.0.6",
-    "onnxruntime",
     "soundfile",
     "requests",
     "nltk",
@@ -38,9 +39,16 @@ dependencies = [
     "pyopenjtalk-plus",
 ]
 
+[project.optional-dependencies]
+# Optional CPU-only CN-RoBERTa backend. The default path uses Transformers/PyTorch.
+cpu-onnx = ["onnxruntime"]
+
 [project.urls]
 "Homepage" = "https://github.com/chinokikiss/GSV-TTS-Lite"
 
 [tool.setuptools.packages.find]
 include = ["gsv_tts", "gsv_tts.*"]
 namespaces = true
+
+[tool.setuptools.package-data]
+gsv_tts = ["data/*.npz", "data/*.md"]

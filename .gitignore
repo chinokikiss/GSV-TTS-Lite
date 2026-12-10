@@ -52,3 +52,7 @@ presets
 
 # Downloaded/local model files for API usage
 models/
+
+# Reproducible local benchmark and audit outputs
+tests/artifacts/
+sync-manifest.json

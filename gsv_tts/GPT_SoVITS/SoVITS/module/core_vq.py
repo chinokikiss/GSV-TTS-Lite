@@ -1,3 +1,4 @@
+import logging
 import typing as tp
 
 from einops import rearrange, repeat
@@ -5,6 +6,8 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 from tqdm import tqdm
+
+logger = logging.getLogger(__name__)
 
 
 def default(val: tp.Any, d: tp.Any) -> tp.Any:
@@ -42,7 +45,7 @@ def kmeans(samples, num_clusters: int, num_iters: int = 10):
     samples = samples[:max_kmeans_samples, :]
     means = sample_vectors(samples, num_clusters)
 
-    print("kmeans start ... ")
+    logger.debug("kmeans start")
     for _ in tqdm(range(num_iters)):
         diffs = rearrange(samples, "n d -> n () d") - rearrange(means, "c d -> () c d")
         dists = -(diffs**2).sum(dim=-1)

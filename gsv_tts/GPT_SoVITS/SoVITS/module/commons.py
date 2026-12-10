@@ -12,13 +12,10 @@ def get_padding(kernel_size, dilation=1):
 
 
 @torch.jit.script
-def fused_add_tanh_sigmoid_multiply(input_a, input_b):
+def fused_add_tanh_sigmoid_multiply(input_a, input_b, n_channels):
+    channels = n_channels[0]
     in_act = input_a + input_b
-    t_act_raw, s_act_raw = torch.chunk(in_act, 2, dim=1)
-    t_act = torch.tanh(t_act_raw)
-    s_act = torch.sigmoid(s_act_raw)
-    acts = t_act * s_act
-    return acts
+    return torch.tanh(in_act[:, :channels, :]) * torch.sigmoid(in_act[:, channels:, :])
 
 
 def convert_pad_shape(pad_shape):

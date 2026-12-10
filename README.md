@@ -56,7 +56,7 @@
 
 为了便于开发者集成，**GSV-TTS-Lite** 大幅精简了代码架构，并已作为 `gsv-tts-lite` 库发布至 PyPI，支持通过 `pip` 一键安装。
 
-目前支持的语言有 **中日英**，支持的模型有 **V2**、**V2Pro**、**V2ProPlus**。
+目前支持的语言有 **中日英**，支持的模型系列包括 **V2**、**V2Pro**、**V2ProPlus**，以及 **V5 Dev** 和 **V5 Turbo**。
 ## 性能对比 (Performance)
 
 > [!NOTE]
@@ -86,8 +86,8 @@
 
 - **CUDA Toolkit**
 > [!IMPORTANT]
-> 当前版本已全面支持 **CUDA**、**MPS (Apple Silicon)** 及 **CPU** 推理后端。
-> 未来计划集成 **ONNX Runtime** 以进一步加速 CPU 与 MPS 的推理速度。
+> 当前版本支持 **CUDA**、**MPS (Apple Silicon)** 及 **CPU** 推理后端。
+> 在 CPU 环境下，启用 `use_bert=True` 时，CN-RoBERTa 可选用 INT8 ONNX Runtime 模型（需额外安装 `pip install gsv-tts-lite[cpu-onnx]`）；未安装时自动回退到 PyTorch。其他推理路径仍由 PyTorch 执行，MPS 使用 PyTorch 后端。
 
 ### 安装部署
 
@@ -342,6 +342,88 @@ print("声纹相似度：", similarity)
 
 </details>
 
+## V5 推理
+
+V5 使用独立入口 `infer_v5()`，返回未经静音裁剪的 48 kHz 音频：
+
+```python
+audio = tts.infer_v5(
+    prompt_audio_path="examples/AnAn.ogg",
+    prompt_audio_text="ちが……ちがう。レイア、貴様は間違っている。",
+    text="こんにちは。今日はいい天気ですね。",
+    text_language="ja",
+    prompt_language="ja",
+    sovits_model="models/v5/s2Gv5dev.pth",
+)
+audio.save("v5.wav")
+```
+
+CUDA 推理在启用 CUDA Graph 与并行 CFG、batch=1、CFG 开启且 `sample_steps > 4` 时可使用 CG-Taylor：基于一阶差分预测 DiT 中间层结果，并以相对 L2 误差阈值 0.015 进行门控。默认策略为前 3 步和末步完整计算，最多连续跳过 5 步。初始化、Prefix、Body、Head 分别捕获 CUDA Graph；Turbo 默认 4 步且 CFG=0，因此默认不会触发 Taylor 跳步。CPU 保留参考求解路径。
+
+通过 `TTSOptimizationConfig(enable_cg_taylor=False)` 可关闭 Taylor；`cg_taylor_threshold` 可调整门控阈值，设为 `0` 强制每步完整计算。CG-Taylor 属于近似推理，不保证与完整计算 bit-for-bit 一致；关闭 Taylor 不会关闭已有 INT8 优化。
+
+同一引擎的 V5 推理、参考音频缓存和 `free_memory()` 共用可重入锁，可兼容外层已有推理锁。推理热路径不执行完整 Python GC，空闲时可调用 `tts.free_memory()`。参考语义输入保留原始 V5 的 9600 点尾部静音：在 16 kHz 下为 0.6 秒，用于兼容原有 semantic token 对齐。
+
+模型加载、卸载和同步 V2 入口同样使用该锁；stream 在消费结束或关闭生成器时释放锁。模型路径统一为规范路径，`Path`、字符串及 Windows 大小写/斜杠别名共用一份模型记录。显式再次加载模型仍会替换已有实例。
+
+CFM graph 缓存同时受条数和显存字节预算约束，默认 16 条、256 MiB，可通过 `TTSOptimizationConfig.graph_cache_max_entries` 与 `graph_cache_max_bytes` 设置。更换 CFG 数值会复用动态输入缓冲；改变并行 CFG、步数、bucket、设备或数据类型会使用对应 graph。权重重载或模型迁移会清除派生缓存；`free_memory()` 会清除 graph、调制与声学参考缓存，再主动回收显存。预算限制保留的缓存，捕获新 graph 期间仍有临时分配。
+
+`to_safetensors()` 导出 V5 时包含配套 `vocoder.pth`，导出目录可以直接作为模型路径。V5 固定使用 32 kHz 声学参考和 48 kHz vocoder，不支持替换为任意采样率配置。非默认 `speed` 的插值和 mask 长度沿用上游公式，以保持权重兼容。
+
+INT8 层迁移和 `half()` 会保留 FP32 量化 scale；CPU 使用反量化参考实现，回到 CUDA 后继续使用 INT8 kernel。向已优化 DiT 重载原始 checkpoint 会恢复未融合层，后续运行时初始化重新完成优化。独立调用 `Sovits.synthesize_v5()` 时，原始参考格式为 `spec/mel`（需要 prompt tokens 和 phones），已编码参考格式为 `features/ge/mel`（不再读取 prompt 参数）；缓存张量应只读使用。
+
+## 显式优化配置
+
+推理优化统一通过 `TTSOptimizationConfig` 配置，不再从运行时环境变量读取 V5 优化开关：
+
+```python
+from gsv_tts import TTS, TTSOptimizationConfig
+
+optimizations = TTSOptimizationConfig(
+    enable_ref_cache=True,
+    ref_cache_max_entries=32,
+    ref_cache_max_bytes=32 * 1024 * 1024,
+    use_kitchen=False,       # False / True / "auto"
+    enable_async=True,
+    async_max_workers=2,
+    enable_cg_taylor=True,
+    cg_taylor_threshold=0.015,
+    graph_cache_max_entries=16,
+    graph_cache_max_bytes=256 * 1024 * 1024,
+)
+
+tts = TTS(optimizations=optimizations)
+# 也可以直接覆盖单项：tts = TTS(optimizations=optimizations, enable_ref_cache=False)
+
+# 实例化后也可以调整；已加载的 V5 模型在下一次 runtime prepare 时应用新设置。
+tts.configure_optimizations(
+    enable_cg_taylor=False,
+    graph_cache_max_bytes=128 * 1024 * 1024,
+)
+
+# 异步接口仍可直接使用；enable_async=True 时使用实例自有线程池。
+async def synthesize():
+    audio = await tts.arun(...)
+    await tts.aclose()
+    return audio
+```
+
+配置项还包括 `enable_flash_attn`、`enable_torch_compile`、`enable_cfm_static_cache`、`enable_modulation_cache`、`modulation_cache_max_bytes`、`enable_cuda_graph`、`enable_parallel_cfg`、`graph_bucket_multiple` 和 `use_int8`。Flash Attention 与 torch.compile 的选择在 GPT 模型加载时生效；若模型已经加载，修改配置后需要卸载并重新加载 GPT 模型。关闭 `enable_cfm_static_cache` 会同时关闭依赖该缓存路径的并行 CFG、CUDA Graph 与 Taylor 路径，回退到参考求解器。
+
+`use_kitchen=False` 是默认值，不会探测或导入可选模块；`"auto"` 会尝试发现兼容的 `kitchen` / `comfy_kitchen` INT8 attention backend，不可用时回退到 PyTorch 路径；`True` 则要求 CUDA、FP16 和可用 kernel，否则抛出明确错误。Kitchen 是可选运行时后端，不加入项目依赖清单。
+
+`enable_async=True` 会为该 TTS 实例创建线程池；设为 `False` 时，异步方法仍可用，但沿用 asyncio 默认 executor。实例关闭时调用 `await tts.aclose()` 释放自有线程池。
+
+## Runtime 与依赖
+
+Runtime 内部模块集中在 `gsv_tts/runtime/`：
+
+- `cache.py`：提供线程安全的 Tensor LRU、V5 `RefFeatureCache`、模型路径规范化及推理串行化锁。
+- `async_runner.py`：提供 `infer_async()`、`infer_stream_async()`、`infer_batched_async()`、`arun()` 和 `aclose()`。
+- `kitchen.py`：按需发现 `kitchen` / `comfy_kitchen` INT8 attention 后端；默认配置不会探测或导入可选模块。
+
+优化运行时不要求额外安装缓存、异步或 JSON 第三方库。`flash-attn` 与 `kitchen` / `comfy_kitchen` 均为可选后端，不属于基础依赖；如需使用，请按目标平台单独安装。PyTorch 也应根据 CUDA、MPS 或 CPU 环境，按照上方安装说明单独安装。
+
 ## Flash Attn
 如果你追求**更低的延迟**和**更高的吞吐量**，强烈建议开启 `Flash Attention` 支持。
 由于该库对编译环境有特定要求，请根据你的系统手动安装：
@@ -353,7 +435,7 @@ print("声纹相似度：", similarity)
     *   预编译 Wheel 包：[lldacing/flash-attention-windows-wheel](https://huggingface.co/lldacing/flash-attention-windows-wheel/tree/main)
 
 > [!TIP]
-> 安装完成后，在TTS配置中设置 `use_flash_attn=True` 即可享受加速效果！🚀
+> 安装完成后，可通过 `TTSOptimizationConfig(enable_flash_attn=True)` 启用；该设置在 GPT 模型加载时生效。🚀
 
 ## 致谢 (Credits)
 特别感谢以下项目：

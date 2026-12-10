@@ -1,3 +1,6 @@
+# Core package dependencies. Install PyTorch separately for the target platform.
+# flash-attn and kitchen/comfy_kitchen are optional runtime backends.
+
 einops
 tqdm
 av
@@ -7,7 +10,6 @@ safetensors
 numpy
 py3langid
 yasbd-lib==1.0.6
-onnxruntime
 soundfile
 requests
 
@@ -23,3 +25,6 @@ jieba
 
 # ja
 pyopenjtalk-plus
+
+# Optional CPU-only CN-RoBERTa backend:
+# pip install "gsv-tts-lite[cpu-onnx]"

@@ -56,7 +56,7 @@
 
 開発者の統合を容易にするため、**GSV-TTS-Lite** はコードアーキテクチャを大幅に簡素化し、`gsv-tts-lite` ライブラリとして PyPI に公開されました。`pip` によるワンクリックインストールをサポートしています。
 
-現在サポートされている言語は**中国語、日本語、英語**で、サポートされているモデルは **V2**、**V2Pro**、**V2ProPlus** です。
+現在サポートされている言語は**中国語、日本語、英語**で、対応モデルシリーズは **V2**、**V2Pro**、**V2ProPlus**、**V5 Dev**、**V5 Turbo** です。
 ## パフォーマンス比較 (Performance)
 
 > [!NOTE]
@@ -86,8 +86,8 @@
 
 - **CUDA Toolkit**
 > [!IMPORTANT]
-> 現在のバージョンでは、CUDA、MPS (Apple Silicon)、および CPU 推論バックエンドを全面的にサポートしています。
-> 今後は ONNX Runtime を統合し、CPU および MPS における推論速度のさらなる高速化を計画しています。
+> 現在のバージョンは CUDA、MPS (Apple Silicon)、CPU の各環境で PyTorch による推論をサポートしています。
+> CPU 環境で `use_bert=True` を指定した場合、CN-RoBERTa はオプションの INT8 ONNX Runtime モデルを利用できます（`pip install gsv-tts-lite[cpu-onnx]`）。追加インストールがない場合は PyTorch に自動フォールバックします。それ以外の推論経路と MPS は PyTorch backend を使用します。
 
 ### インストールとデプロイ
 
@@ -343,6 +343,93 @@ PyTorch 形式のモデル重みファイル（.pth または .ckpt）を safete
 
 </details>
 
+## V5 推論
+
+V5 モデルでは専用の `infer_v5()` エントリーポイントを使用します。戻り値は無音部分をトリミングしていない 48 kHz の音声です。
+
+```python
+audio = tts.infer_v5(
+    prompt_audio_path="examples/AnAn.ogg",
+    prompt_audio_text="ちが……ちがう。レイア、貴様は間違っている。",
+    text="こんにちは。今日はいい天気ですね。",
+    text_language="ja",
+    prompt_language="ja",
+    sovits_model="models/v5/s2Gv5dev.pth",
+)
+audio.save("v5.wav")
+```
+
+サンプリングのデフォルト値は、V5 Dev が 32 steps / CFG 1.30、V5 Turbo が 4 steps / CFG 0 です。V5 推論には V5 Dev または V5 Turbo の SoVITS チェックポイントが必要です。
+
+CUDA では、CUDA Graph と並列 CFG が有効で、batch size が 1、CFG が有効、かつ `sample_steps > 4` の場合に CG-Taylor が使用されます。DiT の中間活性を一次有限差分で予測し、相対 L2 誤差の閾値（デフォルト 0.015）によって予測結果の再利用を判定します。デフォルトポリシーでは最初の 3 steps と最後の step を必ず完全計算し、Body の連続スキップは最大 5 回です。初期化、Prefix、Body、Head はそれぞれ独立した CUDA Graph としてキャプチャされます。デフォルトの V5 Turbo 経路（4 steps、CFG=0）では Taylor によるスキップは発生しません。CPU 推論では参照 Solver 経路を使用します。
+
+CG-Taylor は近似推論であり、完全計算と bit-for-bit で一致する保証はありません。`TTSOptimizationConfig(enable_cg_taylor=False)` で無効化できます。また、`cg_taylor_threshold=0` にすると各 step で Body を完全計算します。Taylor を無効化しても既存の INT8 最適化は無効になりません。
+
+V5 推論、参照特徴キャッシュへのアクセス、`free_memory()` は、TTS インスタンスごとの再入可能ロックで直列化されます。推論のホットパスでは Python の完全な GC を実行しません。エンジンがアイドル状態になったとき、または GPU リソースを解放する前に `tts.free_memory()` を呼び出してください。V5 の参照セマンティック入力には、semantic token のアラインメントをチェックポイントと互換に保つため、9,600 サンプルの末尾無音（16 kHz で 0.6 秒）が保持されます。
+
+モデルのロード・アンロードおよび同期 V2 推論のエントリーポイントも同じインスタンスロックを使用します。ストリーミング推論は Generator の消費中にロックを保持し、Generator の完了または close 時に解放します。モデルパスは正規化されるため、`Path` と文字列、Windows の大文字小文字や区切り文字の違いがあっても同じモデルレコードとして扱われます。明示的にモデルを再ロードした場合は、既存のインスタンスが置き換えられます。
+
+CFM CUDA Graph キャッシュは、エントリ数と保持する GPU メモリ量の両方で制限されます。デフォルトは 16 エントリ、256 MiB で、`graph_cache_max_entries` と `graph_cache_max_bytes` から変更できます。CFG 値の変更では動的入力バッファを再利用し、並列 CFG、step 数、bucket、device、dtype が変わる場合は対応する graph を使用します。重みの再ロードやモデルの device 移動時には派生 Runtime キャッシュが無効化されます。`free_memory()` は graph、modulation、音響参照キャッシュを消去してから GPU キャッシュメモリを解放します。設定した予算が制限するのは保持されるキャッシュであり、graph のキャプチャ中には一時的なメモリ割り当てが発生する場合があります。
+
+`to_safetensors()` で V5 チェックポイントをエクスポートすると、対応する `vocoder.pth` も出力され、エクスポート先ディレクトリをそのままモデルパスとして使用できます。V5 の音響参照経路は 32 kHz、vocoder は 48 kHz に固定されています。デフォルト以外の `speed` に対する補間と mask の長さは、チェックポイント互換性を保つため上流の式に従います。
+
+INT8 レイヤーの移行と `half()` の実行後も FP32 の量子化 scale は保持されます。CPU 推論では dequantize した参照実装を使用し、CUDA に戻すと INT8 kernel 経路を再び使用できます。最適化済み DiT に元の checkpoint を再ロードすると fusion 前のレイヤーに戻り、次回の Runtime 初期化時に再び最適化されます。 `Sovits.synthesize_v5()` を直接呼び出す場合、raw reference は `spec/mel` 形式（prompt tokens と phones が必要）、encode 済み reference は `features/ge/mel` 形式（prompt 引数は読み込みません）です。キャッシュされた Tensor は読み取り専用として扱ってください。
+
+## 明示的な最適化設定
+
+推論最適化は、公開 dataclass `TTSOptimizationConfig` を使って TTS インスタンスごとに設定します。V5 の最適化スイッチは実行時環境変数から読み込みません。
+
+```python
+from gsv_tts import TTS, TTSOptimizationConfig
+
+optimizations = TTSOptimizationConfig(
+    enable_ref_cache=True,
+    ref_cache_max_entries=32,
+    ref_cache_max_bytes=32 * 1024 * 1024,
+    use_kitchen=False,       # False / True / "auto"
+    enable_async=True,
+    async_max_workers=2,
+    enable_cg_taylor=True,
+    cg_taylor_threshold=0.015,
+    graph_cache_max_entries=16,
+    graph_cache_max_bytes=256 * 1024 * 1024,
+)
+
+tts = TTS(optimizations=optimizations)
+
+# インスタンス生成後も設定を変更できます。
+# ロード済み V5 モデルには、次回の Runtime prepare 時に反映されます。
+tts.configure_optimizations(
+    enable_cg_taylor=False,
+    graph_cache_max_bytes=128 * 1024 * 1024,
+)
+
+# 非同期 API は引き続き利用できます。
+# enable_async=True の場合、このインスタンス専用の ThreadPoolExecutor を使用します。
+async def synthesize():
+    audio = await tts.arun(...)
+    await tts.aclose()
+    return audio
+```
+
+その他の設定項目：`enable_flash_attn`、`enable_torch_compile`、`enable_cfm_static_cache`、`enable_modulation_cache`、`modulation_cache_max_bytes`、`enable_cuda_graph`、`enable_parallel_cfg`、`graph_bucket_multiple`、`use_int8`。
+
+Flash Attention と `torch.compile` の選択は GPT モデルのロード時に反映されます。すでに GPT モデルをロードしている場合は、設定変更後にモデルをアンロードして再ロードしてください。`enable_cfm_static_cache` を無効にすると、依存する parallel CFG、CUDA Graph、Taylor 経路も無効になり、参照 Solver にフォールバックします。
+
+`use_kitchen=False` がデフォルトであり、オプションモジュールの検出や import は行いません。`"auto"` は互換性のある `kitchen` / `comfy_kitchen` INT8 attention backend を検出し、利用できない場合は PyTorch 経路にフォールバックします。`True` は CUDA、FP16 推論、利用可能な kernel を要求し、条件を満たさない場合は明示的なエラーを発生させます。Kitchen はオプションの Runtime backend であり、プロジェクトの必須依存関係には含まれません。
+
+`enable_async=True` の場合、TTS インスタンス専用の thread pool を作成します。`False` の場合も非同期メソッドは利用でき、asyncio の default executor を使用します。`await tts.aclose()` を呼び出すと、インスタンスが所有する executor を終了します。
+
+## Runtime と依存関係
+
+Runtime の内部モジュールは `gsv_tts/runtime/` にまとめられています。
+
+- `cache.py`：スレッドセーフな Tensor LRU、V5 `RefFeatureCache`、モデルパスの正規化、推論の直列化を提供します。
+- `async_runner.py`：`infer_async()`、`infer_stream_async()`、`infer_batched_async()`、`arun()`、`aclose()` を提供します。
+- `kitchen.py`：オプションの `kitchen` / `comfy_kitchen` INT8 attention backend を必要時に検出します。デフォルト設定では検出も import も行いません。
+
+最適化 Runtime のために、追加の cache、async I/O、JSON 用サードパーティパッケージをインストールする必要はありません。`flash-attn` と `kitchen` / `comfy_kitchen` はオプション backend であり、必須依存関係ではありません。必要な場合のみ個別にインストールしてください。PyTorch も CUDA、MPS、CPU の環境に応じて、上記の手順で個別にインストールしてください。
+
 ## Flash Attn
 **より低い遅延**と**より高いスループット**を追求する場合、`Flash Attention` サポートを有効にすることを強く推奨します。
 このライブラリはコンパイル環境に特定の要件があるため、システムに応じて手動でインストールしてください：
@@ -354,7 +441,7 @@ PyTorch 形式のモデル重みファイル（.pth または .ckpt）を safete
     *   事前コンパイル済み Wheel パッケージ：[lldacing/flash-attention-windows-wheel](https://huggingface.co/lldacing/flash-attention-windows-wheel/tree/main)
 
 > [!TIP]
-> インストール完了後、TTS 設定で `use_flash_attn=True` を設定するだけで加速効果を楽しめます！🚀
+> インストール後、`TTSOptimizationConfig(enable_flash_attn=True)` で有効化できます。この設定は GPT モデルのロード時に反映されます。🚀
 
 ## 謝辞 (Credits)
 以下のプロジェクトに特別な感謝を表します：

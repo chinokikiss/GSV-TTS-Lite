@@ -1,3 +1,4 @@
+import logging
 from typing import List
 from typing import Tuple
 
@@ -10,6 +11,8 @@ else:
 
 from pypinyin import lazy_pinyin
 from pypinyin import Style
+
+logger = logging.getLogger(__name__)
 
 
 class ToneSandhi:
@@ -745,16 +748,16 @@ class ToneSandhi:
         try:
             seg = self._merge_yi(seg)
         except:
-            print("_merge_yi failed")
+            logger.warning("_merge_yi failed", exc_info=True)
         seg = self._merge_reduplication(seg)
         try:
             seg = self._merge_continuous_three_tones(seg)
         except:
-            print("_merge_continuous_three_tones failed")
+            logger.warning("_merge_continuous_three_tones failed", exc_info=True)
         try:
             seg = self._merge_continuous_three_tones_2(seg)
         except:
-            print("_merge_continuous_three_tones_2 failed")
+            logger.warning("_merge_continuous_three_tones_2 failed", exc_info=True)
 
         seg = self._merge_er(seg)
         return seg

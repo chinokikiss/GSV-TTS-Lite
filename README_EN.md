@@ -56,7 +56,7 @@ Beyond the leap in performance, **GSV-TTS-Lite** implements the **decoupling of 
 
 To facilitate integration for developers, **GSV-TTS-Lite** features a significantly streamlined code architecture and is available on PyPI as the `gsv-tts-lite` library, supporting one-click installation via `pip`.
 
-The currently supported languages are **Chinese, Japanese, and English**. The available models include **V2, V2Pro and V2ProPlus**.
+The currently supported languages are **Chinese, Japanese, and English**. Supported model families include **V2, V2Pro, V2ProPlus, V5 Dev, and V5 Turbo**.
 ## Performance Comparison
 
 > [!NOTE]
@@ -86,8 +86,8 @@ As shown, **GSV-TTS-Lite** achieves **3x ~ 4x** speed improvements while **halvi
 
 - **CUDA Toolkit**
 > [!IMPORTANT]
-> The current version provides full support for CUDA, MPS (Apple Silicon), and CPU inference backends.
-> Future updates will integrate ONNX Runtime to further enhance inference performance on CPU and MPS.
+> The current version supports CUDA, MPS (Apple Silicon), and CPU inference through PyTorch.
+> For CPU runs with `use_bert=True`, CN-RoBERTa can optionally use the INT8 ONNX Runtime model (`pip install gsv-tts-lite[cpu-onnx]`). Without that extra, it automatically falls back to PyTorch. Other inference paths continue to use PyTorch; MPS also uses the PyTorch backend.
 
 ### Installation Steps
 
@@ -344,6 +344,93 @@ Asynchronous version of the `infer_batched` method.
 
 </details>
 
+## V5 Inference
+
+V5 models use the dedicated `infer_v5()` entry point. It returns untrimmed 48 kHz audio:
+
+```python
+audio = tts.infer_v5(
+    prompt_audio_path="examples/AnAn.ogg",
+    prompt_audio_text="ちが……ちがう。レイア、貴様は間違っている。",
+    text="Hello. The weather is nice today.",
+    text_language="en",
+    prompt_language="ja",
+    sovits_model="models/v5/s2Gv5dev.pth",
+)
+audio.save("v5.wav")
+```
+
+The default sampling settings are 32 steps with CFG 1.30 for V5 Dev, and 4 steps with CFG 0 for V5 Turbo. V5 requires a V5 Dev or V5 Turbo SoVITS checkpoint.
+
+On CUDA, CG-Taylor can be selected when CUDA Graph and parallel CFG are enabled, the batch size is 1, CFG is enabled, and `sample_steps > 4`. It uses first-order finite-difference prediction for intermediate DiT activations and gates reuse with a relative L2 error threshold (default: 0.015). The default policy runs the first 3 steps and the final step in full, and allows at most 5 consecutive skipped body evaluations. Initialization, Prefix, Body, and Head are captured as separate CUDA Graph stages. The default V5 Turbo path (4 steps, CFG=0) does not trigger Taylor skipping. CPU inference uses the reference solver path.
+
+CG-Taylor is an approximate inference path and is not guaranteed to be bitwise identical to full computation. Set `TTSOptimizationConfig(enable_cg_taylor=False)` to disable it, or set `cg_taylor_threshold=0` to force full body evaluation at every step. Disabling Taylor does not disable INT8 optimization.
+
+V5 inference, reference-feature cache access, and `free_memory()` are serialized by a re-entrant lock on each TTS instance. The inference hot path avoids a full Python garbage-collection pass; call `tts.free_memory()` when the engine is idle or before releasing GPU resources. V5 reference semantic input retains the checkpoint-compatible 9,600-sample tail silence (0.6 seconds at 16 kHz) required for semantic-token alignment.
+
+Model loading/unloading and synchronous V2 inference entry points use the same instance lock. Streaming inference holds the lock while the generator is being consumed and releases it when the generator completes or is closed. Model paths are normalized so equivalent `Path` and string forms, including Windows case and separator variants, resolve to the same model record. Explicitly loading a model again still replaces the existing instance.
+
+The CFM CUDA Graph cache is bounded by both entry count and retained GPU-memory budget. Defaults are 16 entries and 256 MiB, configurable through `graph_cache_max_entries` and `graph_cache_max_bytes`. Changing the CFG scale reuses dynamic input buffers; changes to parallel CFG, step count, bucket, device, or dtype select a corresponding graph. Reloading weights or moving a model invalidates derived runtime caches. `free_memory()` clears graph, modulation, and acoustic-reference caches before releasing cached GPU memory. The configured cache budget limits retained entries; graph capture can still require temporary allocations.
+
+When exporting a V5 checkpoint with `to_safetensors()`, the matching `vocoder.pth` is included, and the export directory can be used directly as the model path. V5 uses a fixed 32 kHz acoustic reference path and a 48 kHz vocoder. Non-default `speed` interpolation and mask lengths follow the upstream formulas for checkpoint compatibility.
+
+INT8 layer migration and `half()` preserve FP32 quantization scales. CPU inference uses the dequantized reference implementation; moving the model back to CUDA allows the INT8 kernel path to be used again. Reloading an original checkpoint into an already optimized DiT restores the unfused layers, which are optimized again during runtime initialization. For direct `Sovits.synthesize_v5()` calls, raw references use the `spec/mel` format and require prompt tokens and phones; pre-encoded references use `features/ge/mel` and do not read prompt arguments. Treat cached tensors as read-only.
+
+## Explicit Optimization Configuration
+
+Inference optimizations are controlled per TTS instance through the public `TTSOptimizationConfig` dataclass. V5 optimization switches are not read from runtime environment variables:
+
+```python
+from gsv_tts import TTS, TTSOptimizationConfig
+
+optimizations = TTSOptimizationConfig(
+    enable_ref_cache=True,
+    ref_cache_max_entries=32,
+    ref_cache_max_bytes=32 * 1024 * 1024,
+    use_kitchen=False,       # False / True / "auto"
+    enable_async=True,
+    async_max_workers=2,
+    enable_cg_taylor=True,
+    cg_taylor_threshold=0.015,
+    graph_cache_max_entries=16,
+    graph_cache_max_bytes=256 * 1024 * 1024,
+)
+
+tts = TTS(optimizations=optimizations)
+
+# Update selected settings after construction.
+# Existing V5 models apply them on the next runtime preparation.
+tts.configure_optimizations(
+    enable_cg_taylor=False,
+    graph_cache_max_bytes=128 * 1024 * 1024,
+)
+
+# Async methods remain available. With enable_async=True, this instance
+# uses its own ThreadPoolExecutor.
+async def synthesize():
+    audio = await tts.arun(...)
+    await tts.aclose()
+    return audio
+```
+
+Additional options include `enable_flash_attn`, `enable_torch_compile`, `enable_cfm_static_cache`, `enable_modulation_cache`, `modulation_cache_max_bytes`, `enable_cuda_graph`, `enable_parallel_cfg`, `graph_bucket_multiple`, and `use_int8`.
+
+Flash Attention and `torch.compile` are selected when GPT models are loaded. If a GPT model is already loaded, unload and reload it after changing either option. Disabling `enable_cfm_static_cache` also disables the dependent parallel-CFG, CUDA-Graph, and Taylor paths and falls back to the reference solver.
+
+`use_kitchen=False` is the default and does not probe or import an optional backend. `"auto"` attempts to discover a compatible `kitchen` or `comfy_kitchen` INT8-attention backend and falls back to the PyTorch path if unavailable. `True` requires CUDA, FP16 inference, and a usable kernel; otherwise it raises an explicit error. Kitchen is an optional runtime backend and is not part of the project dependency list.
+
+With `enable_async=True`, the TTS instance creates and owns a thread pool. With `enable_async=False`, async methods remain usable through asyncio's default executor. Call `await tts.aclose()` to shut down the instance-owned executor.
+
+## Runtime and Dependencies
+
+Runtime components are organized under `gsv_tts/runtime/`:
+
+- `cache.py`: thread-safe tensor LRU caches, the V5 `RefFeatureCache`, model-path normalization, and inference serialization.
+- `async_runner.py`: `infer_async()`, `infer_stream_async()`, `infer_batched_async()`, `arun()`, and `aclose()`.
+- `kitchen.py`: on-demand discovery of the optional `kitchen` / `comfy_kitchen` INT8-attention backend. The default configuration does not probe or import it.
+
+The optimized runtime does not require additional third-party cache, async-I/O, or JSON packages. `flash-attn` and `kitchen` / `comfy_kitchen` are optional backends, not mandatory dependencies; install them separately only if needed. Install PyTorch separately according to the target CUDA, MPS, or CPU environment.
+
 ## Flash Attn
 If you are looking for **lower latency** and **higher throughput**, it is highly recommended to enable `Flash Attention` support.
 Since this library has specific compilation requirements, please install it manually based on your system:
@@ -355,7 +442,7 @@ Since this library has specific compilation requirements, please install it manu
     *   Pre-compiled Wheels: [lldacing/flash-attention-windows-wheel](https://huggingface.co/lldacing/flash-attention-windows-wheel/tree/main)
 
 > [!TIP]
-> After installation, set `use_flash_attn=True` in your TTS configuration to enjoy the acceleration! 🚀
+> After installation, enable it with `TTSOptimizationConfig(enable_flash_attn=True)`. This setting takes effect when GPT models are loaded. 🚀
 
 ## Credits
 Special thanks to the following projects:

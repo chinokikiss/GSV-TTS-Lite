@@ -109,7 +109,7 @@ class Generator(torch.nn.Module):
 
         if gin_channels != 0:
             self.cond = nn.Conv1d(gin_channels, upsample_initial_channel, 1)
-    
+
     def forward(self, x, g=None):
         x = self.conv_pre(x)
         if g is not None:
@@ -192,8 +192,8 @@ class TextEncoder(nn.Module):
         self.proj = nn.Conv1d(hidden_channels, out_channels * 2, 1)
 
         self.y_overlap = None
-    
-    def infer(self, y, text, ge, speed, stream_mode=False, valid_start_idx=None, overlap_len=None, slice_indices=None):
+
+    def infer(self, y, text, ge, speed, stream_mode=False, valid_start_idx=None, overlap_len=None, slice_indices=None, return_features=False):
         y_mask = torch.ones((1, 1, y.size(2)), dtype=y.dtype, device=y.device)
         y = self.ssl_proj(y * y_mask) * y_mask
         y = self.encoder_ssl(y * y_mask, y_mask)
@@ -205,7 +205,7 @@ class TextEncoder(nn.Module):
 
         y = self.mrte(y, y_mask, text, text_mask, ge, slice_indices)
         y = self.encoder2(y * y_mask, y_mask)
-        
+
         if stream_mode:
             y = y[:, :, valid_start_idx:]
             y_mask = y_mask[:, :, valid_start_idx:]
@@ -213,10 +213,13 @@ class TextEncoder(nn.Module):
             if not self.y_overlap is None:
                 y[:, :, :overlap_len] = self.y_overlap*(1-alpha) + y[:, :, :overlap_len]*alpha
             self.y_overlap = y[:, :, -overlap_len:]
-        
+
         if speed != 1:
             y = F.interpolate(y, size=int(y.shape[-1] / speed) + 1, mode="linear")
             y_mask = F.interpolate(y_mask, size=y.shape[-1], mode="nearest")
+
+        if return_features:
+            return y
 
         stats = self.proj(y) * y_mask
         m, logs = torch.split(stats, self.out_channels, dim=1)
@@ -417,9 +420,6 @@ class SynthesizerTrn(nn.Module):
         if bucket and bucket.vits_cuda_graph is not None:
             bucket.flow_z_p_padded[..., :z_current_length].copy_(z_p)
             bucket.flow_y_mask_padded[..., :z_current_length].copy_(y_mask)
-            if z_current_length < bucket.sovits_cache:
-                # Longer chunks may have marked this shared mask's tail as valid.
-                bucket.flow_y_mask_padded[..., z_current_length:].zero_()
             bucket.flow_ge.copy_(ge)
 
             bucket.vits_cuda_graph.replay()
