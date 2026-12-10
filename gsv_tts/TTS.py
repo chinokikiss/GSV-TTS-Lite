@@ -278,7 +278,7 @@ class TTS:
             return AudioClip(self.audio_queue, audio, self.samplerate, audio_len_s, subtitles, text)
         
         finally:
-            self._empty_cache()
+            self._empty_cache(collect=False)
 
     @torch.inference_mode()
     def infer_stream(
@@ -497,7 +497,7 @@ class TTS:
             if debug: logging.info(f"Stream inference complete. Generated {audio_len_s:.2f}s of audio.")
         
         finally:
-            self._empty_cache()
+            self._empty_cache(collect=False)
     
     @torch.inference_mode()
     def infer_batched(
@@ -869,7 +869,7 @@ class TTS:
             return tuple(result)
         
         finally:
-            self._empty_cache()
+            self._empty_cache(collect=False)
     
     @torch.inference_mode()
     def infer_vc(
@@ -967,7 +967,7 @@ class TTS:
             return AudioClip(self.audio_queue, audio, self.samplerate, audio_len_s, subtitles, prompt_audio_text)
         
         finally:
-            self._empty_cache()
+            self._empty_cache(collect=False)
 
     async def infer_async(
         self,
@@ -1542,6 +1542,18 @@ class TTS:
             self._empty_cache()
     
     
+    def free_memory(self):
+        """
+        Explicitly releases Python garbage and cached GPU memory.
+
+        Inference calls no longer run the full Python garbage collection on exit
+        (it costs ~0.1 s per call on a loaded engine), so call this when the engine
+        goes idle, before loading other models, or before handing the GPU to
+        another process.
+        """
+        self._empty_cache(collect=True)
+    
+    
     def _check_pause(self, text: str):
         return text.endswith(self.punctuation) or text[-3:] in ["...", "。。。"]
     
@@ -1814,9 +1826,13 @@ class TTS:
             audio_data = np.concatenate(frames, axis=1)
             return torch.from_numpy(audio_data), stream.rate
     
-    def _empty_cache(self):
+    def _empty_cache(self, collect: bool = True):
+        # The full gc pass is only worth it on low-frequency paths (model load /
+        # unload, explicit cache updates, free_memory). Hot inference paths call
+        # with collect=False so they only hand unused GPU blocks back to the driver.
         try:
-            gc.collect()
+            if collect:
+                gc.collect()
             if self.tts_config.device.type == "cuda":
                 torch.cuda.empty_cache()
             elif self.tts_config.device.type == "mps":
