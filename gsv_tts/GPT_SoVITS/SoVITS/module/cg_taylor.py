@@ -1,16 +1,16 @@
 import torch
 from torch.nn import functional as F
 
-from .v5 import V5_AUDIO_CHANNELS, V5_FEATURE_CHANNELS, TaylorPolicy, guided_velocity
+from .v5 import V5_AUDIO_CHANNELS, TaylorPolicy, guided_velocity
 
 
 class TaylorCache:
     """First-order finite differences between full DiT steps."""
 
-    def __init__(self, shape, device, dtype):
-        self.value = torch.empty(shape, device=device, dtype=dtype)
-        self.slope = torch.empty_like(self.value)
-        self.prediction = torch.empty_like(self.value)
+    def __init__(self, shape, device, dtype, buffers=None):
+        if buffers is None:
+            buffers = tuple(torch.empty(shape, device=device, dtype=dtype) for _ in range(3))
+        self.value, self.slope, self.prediction = buffers
         self.last_step = None
         self.has_slope = False
 
@@ -35,7 +35,7 @@ class TaylorCache:
 
 class GraphStage:
     def __init__(self, fn, inputs, capture, pool=None, stream=None):
-        self.fn = fn
+        self.fn = fn if not capture else None
         self.inputs = inputs
         self.graph = None
         if capture:
@@ -60,34 +60,51 @@ class GraphStage:
 class TaylorCFMStage:
     """Confidence-gated CFG solver with fixed input buffers and optional observer."""
 
-    def __init__(self, model, frames, steps, device, dtype, padded, capture, cfg_rate=1.3, policy=None):
+    def __init__(self, model, frames, steps, device, dtype, padded, capture, cfg_rate=1.3, policy=None, runtime=None):
         self.steps, self.padded = steps, padded
         self.policy = policy or TaylorPolicy()
         self.default_cfg_rate = cfg_rate
-        self.positions = torch.arange(frames, device=device)
-        self.noise = torch.zeros(1, V5_AUDIO_CHANNELS, frames, device=device, dtype=dtype)
-        self.features = torch.zeros(1, V5_FEATURE_CHANNELS, frames, device=device, dtype=dtype)
-        self.prompt = torch.zeros_like(self.noise)
-        self.valid_mask = torch.ones(1, frames, device=device, dtype=torch.bool)
-        self.target_mask = torch.ones(1, 1, frames, device=device, dtype=torch.bool)
-        self.cfg_scale = torch.ones(1, device=device, dtype=torch.float32)
-        self.x = torch.zeros_like(self.noise)
         dim = model.input_embed.proj.out_features
-        self.condition = torch.zeros(2, frames, dim, device=device, dtype=dtype)
-        self.first = torch.zeros_like(self.condition)
-        self.last = torch.zeros_like(self.condition)
-        self.first_cache = TaylorCache(self.first.shape, device, dtype)
-        self.last_cache = TaylorCache(self.last.shape, device, dtype)
-        self.norm_input = torch.empty_like(self.first) if padded else None
-        self.invalid_hidden = torch.empty(1, frames, 1, device=device, dtype=torch.bool) if padded else None
+        if runtime is None:
+            from .cuda_graph import GraphRuntime
+            runtime = GraphRuntime()
+            runtime.device, runtime.dtype = torch.device(device), dtype
+        common = runtime.cfm_buffers(1, frames)
+        hidden = runtime.taylor_buffers(frames, dim, len(model.transformer_blocks), model.transformer_blocks[0].attn_norm.linear.out_features)
+        self.positions = common["positions"]
+        self.noise, self.features, self.prompt = common["noise"], common["features"], common["prompt_x"]
+        self.valid_mask, self.target_mask = common["valid_mask"], common["target_mask"]
+        self.cfg_scale, self.x = common["cfg_scale"], common["output"]
+        self.condition, self.first, self.last = hidden["condition"], hidden["first"], hidden["last"]
+        self.first_cache = TaylorCache(self.first.shape, device, dtype, tuple(hidden[f"first_{name}"] for name in ("value", "slope", "prediction")))
+        self.last_cache = TaylorCache(self.last.shape, device, dtype, tuple(hidden[f"last_{name}"] for name in ("value", "slope", "prediction")))
+        self.norm_input = hidden["norm_input"] if padded else None
+        self.invalid_hidden = hidden["invalid_hidden"] if padded else None
+        self.noise.zero_()
+        self.features.zero_()
+        self.prompt.zero_()
+        self.x.zero_()
+        self.condition.zero_()
+        self.first.zero_()
+        self.last.zero_()
+        self.valid_mask.fill_(True)
+        self.target_mask.fill_(True)
+        self.cfg_scale.fill_(cfg_rate)
         rope = model.rotary_embed.forward_cos_sin_from_seq_len(frames)
-        self.attention_mask = torch.ones(2, frames, device=device, dtype=torch.bool) if padded else None
+        self.rope = rope
+        self.attention_mask = hidden["attention_mask"] if padded else None
+        if padded:
+            self.attention_mask.fill_(True)
         self.modulations, self.final_modulations = model.prepare_modulation_schedule(
             tuple(index / steps for index in range(steps)), 1, device, dtype
         )
-        self.first_modulation = self.modulations[0, 0].clone()
-        self.body_modulation = self.modulations[0, 1:].clone()
-        self.final_modulation = self.final_modulations[0].clone()
+        self.first_modulation = hidden["first_modulation"]
+        self.body_modulation = hidden["body_modulation"]
+        self.final_modulation = hidden["final_modulation"]
+        self.first_modulation.copy_(self.modulations[0, 0])
+        self.body_modulation.copy_(self.modulations[0, 1:])
+        self.final_modulation.copy_(self.final_modulations[0])
+        self.buffers = (common, hidden, rope, self.modulations, self.final_modulations)
         target_mask, attention_mask = self.target_mask, self.attention_mask
         x_out, condition_out, first_out, last_out = self.x, self.condition, self.first, self.last
         cfg_scale = self.cfg_scale
@@ -119,8 +136,9 @@ class TaylorCFMStage:
             x_out.copy_(x + (1 / steps) * velocity).masked_fill_(~target_mask, 0)
             return x_out
 
-        pool = torch.cuda.graph_pool_handle() if capture else None
-        stream = torch.cuda.Stream(device=device) if capture else None
+        if capture:
+            runtime._initialize()
+        pool, stream = runtime.pool, runtime.stream
         self.initialize = GraphStage(initialize, (self.noise, self.features, self.prompt, self.valid_mask), capture, pool, stream)
         self.prefix = GraphStage(prefix, (self.x, self.condition, self.first_modulation), capture, pool, stream)
         self.body = GraphStage(body, (self.first, self.body_modulation), capture, pool, stream)

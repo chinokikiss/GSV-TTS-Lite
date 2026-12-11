@@ -414,6 +414,10 @@ async def synthesize():
 
 `enable_async=True` 会为该 TTS 实例创建线程池；设为 `False` 时，异步方法仍可用，但沿用 asyncio 默认 executor。实例关闭时调用 `await tts.aclose()` 释放自有线程池。
 
+V5 的 CUDA Graph 路径自动共享 encoder、CFM、vocoder 的图池和 capture stream，无需额外开关。CFM 与 CG-Taylor 的输入、输出和 Taylor 状态使用跨 bucket 的固定缓冲；各 bucket 保持独立的连续 shape/stride，返回值会复制为调用方独占的 Tensor。encoder、vocoder 按精确 shape 缓存图，新 shape 的首次请求包含预热和捕获成本。
+
+`graph_cache_max_entries` 和 `graph_cache_max_bytes` 统一约束这三段的图缓存。显存预算包含图池实际保留的工作区、固定缓冲及 capture stream 的库工作区；逐项 LRU 淘汰不会立即缩小共享池，超过预算时会释放整组图池并重新捕获当前请求。单个图仍超过预算或缓存上限为零时只执行本次请求，不保留图。不同 CUDA stream 的访问会通过事件排序，模型重载、设备/精度变化和 `free_memory()` 会清理图及缓冲。
+
 ## Runtime 与依赖
 
 Runtime 内部模块集中在 `gsv_tts/runtime/`：

@@ -1,8 +1,9 @@
 import math
-from collections import OrderedDict
 
 import torch
 from torch import nn
+
+from .cuda_graph import GraphRuntime
 
 from .v5 import (
     V5_AUDIO_CHANNELS,
@@ -38,26 +39,27 @@ class CFM(nn.Module):
         self.taylor_threshold = 0.015
         self.taylor_policy = TaylorPolicy()
         self.graph_bucket_multiple = 32
-        self._graph_cache = OrderedDict()
-        self._graph_sizes = {}
+        self.graph_runtime = GraphRuntime()
+        self.graph_runtime.watch(self)
+        self._graph_cache = self.graph_runtime.entries
         self._graph_cache_max = 16
         self.graph_cache_max_bytes = 256 * 2**20
         if hasattr(dit, "add_runtime_invalidator"):
             dit.add_runtime_invalidator(self.clear_runtime_cache)
 
     def clear_runtime_cache(self):
-        self._graph_cache.clear()
-        self._graph_sizes.clear()
+        self.graph_runtime.clear()
         rotary = getattr(self.estimator, "rotary_embed", None)
         if rotary is not None:
             rotary.clear_cache()
 
     def runtime_cache_info(self):
-        return {
-            "entries": len(self._graph_cache),
-            "bytes": sum(self._graph_sizes.get(key, 0) for key in self._graph_cache),
-            "max_bytes": self.graph_cache_max_bytes,
-        }
+        info = self.graph_runtime.info()
+        info["max_bytes"] = self.graph_cache_max_bytes
+        return info
+
+    def graph_context(self, device, dtype):
+        return self.graph_runtime.use(device, dtype, self._graph_cache_max, self.graph_cache_max_bytes)
 
     def _apply(self, fn, recurse=True):
         self.clear_runtime_cache()
@@ -141,62 +143,41 @@ class CFM(nn.Module):
         return x
 
     def _capture_graph(self, batch, frames, padded, steps, use_cfg, device, dtype):
-        entry = {
-            "positions": torch.arange(frames, device=device),
-            "noise": torch.zeros(batch, self.in_channels, frames, device=device, dtype=dtype),
-            "features": torch.zeros(batch, 512, frames, device=device, dtype=dtype),
-            "prompt_x": torch.zeros(batch, self.in_channels, frames, device=device, dtype=dtype),
-            "valid_mask": torch.ones(batch, frames, device=device, dtype=torch.bool),
-            "target_mask": torch.ones(batch, 1, frames, device=device, dtype=torch.bool),
-            "cfg_scale": torch.ones(1, device=device, dtype=torch.float32),
-        }
+        entry = self.graph_runtime.cfm_buffers(batch, frames)
+        for name in ("noise", "features", "prompt_x"):
+            entry[name].zero_()
+        for name in ("valid_mask", "target_mask", "cfg_scale"):
+            entry[name].fill_(1)
         rope = self.estimator.rotary_embed.forward_cos_sin_from_seq_len(frames)
         modulations = self._modulations(steps, device, dtype, batch * (2 if use_cfg and self.use_parallel_cfg else 1))
         def run():
-            return self._solve_full(entry["noise"], entry["features"], entry["prompt_x"], entry["valid_mask"], entry["target_mask"], rope, steps, entry["cfg_scale"], use_cfg, padded, modulations)
-        stream = torch.cuda.Stream(device=device)
-        stream.wait_stream(torch.cuda.current_stream(device))
-        with torch.cuda.stream(stream):
-            for _ in range(3):
-                output = run()
-        stream.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            output = run()
-        stream.synchronize()
-        entry.update(graph=graph, output=output)
+            entry["output"].copy_(self._solve_full(entry["noise"], entry["features"], entry["prompt_x"], entry["valid_mask"], entry["target_mask"], rope, steps, entry["cfg_scale"], use_cfg, padded, modulations))
+        entry.update(graph=self.graph_runtime.capture(run), rope=rope, modulations=modulations)
         return entry
 
     def _evict_graph(self):
-        key, _ = self._graph_cache.popitem(last=False)
-        self._graph_sizes.pop(key, None)
+        self.graph_runtime.synchronize()
+        self._graph_cache.popitem(last=False)
+        self.graph_runtime._measure()
 
     def _run_graph(self, noise, features, prompt, steps, cfg_rate):
+        with self.graph_context(noise.device, noise.dtype):
+            return self._run_graph_locked(noise, features, prompt, steps, cfg_rate)
+
+    def _run_graph_locked(self, noise, features, prompt, steps, cfg_rate):
         batch, _, frames = noise.shape
         device, dtype = noise.device, noise.dtype
         capacity = _bucket_frames(frames, self.graph_bucket_multiple)
         padded = frames < capacity
         use_cfg = cfg_rate > 1e-5
         taylor = self._use_taylor(batch, steps, use_cfg)
-        key = (batch, capacity, padded, steps, use_cfg, device, dtype, taylor, self.use_cuda_graph, self.use_parallel_cfg, self.use_modulation_cache, self.taylor_policy)
-        entry = self._graph_cache.get(key)
-        if entry is not None:
-            self._graph_cache.move_to_end(key)
-        else:
-            while self._graph_cache and len(self._graph_cache) >= self._graph_cache_max:
-                self._evict_graph()
-            before = torch.cuda.memory_allocated(device)
+        key = ("cfm", batch, capacity, padded, steps, use_cfg, device, dtype, taylor, self.use_cuda_graph, self.use_parallel_cfg, self.use_modulation_cache, self.taylor_policy)
+        def factory():
             if taylor:
                 from .cg_taylor import TaylorCFMStage
-                entry = TaylorCFMStage(self.estimator, capacity, steps, device, dtype, padded, self.use_cuda_graph, policy=self.taylor_policy)
-            else:
-                entry = self._capture_graph(batch, capacity, padded, steps, use_cfg, device, dtype)
-            size = max(0, torch.cuda.memory_allocated(device) - before)
-            while self._graph_cache and self.runtime_cache_info()["bytes"] + size > self.graph_cache_max_bytes:
-                self._evict_graph()
-            if size <= self.graph_cache_max_bytes and self._graph_cache_max > 0:
-                self._graph_cache[key] = entry
-                self._graph_sizes[key] = size
+                return TaylorCFMStage(self.estimator, capacity, steps, device, dtype, padded, self.use_cuda_graph, policy=self.taylor_policy, runtime=self.graph_runtime)
+            return self._capture_graph(batch, capacity, padded, steps, use_cfg, device, dtype)
+        entry = self.graph_runtime.get(key, factory)
         if taylor:
             return entry.run(noise, features, prompt, self.taylor_threshold, cfg_rate=cfg_rate)
         if padded:

@@ -71,6 +71,8 @@ class Sovits:
         self.samplerate = 48000 if self.is_v5 else hps.data.sampling_rate
         self._v5_runtime_ready = False
         self._v5_runtime_signature = None
+        if self.is_v5 and isinstance(vocoder, torch.nn.Module):
+            self.vq_model.cfm.graph_runtime.watch(vocoder)
 
     def prepare_v5_runtime(self):
         if not self.is_v5:
@@ -105,6 +107,7 @@ class Sovits:
             "mel": reference_mel.contiguous(),
         }
 
+    @torch.inference_mode()
     def synthesize_v5(self, codes, phones, prompt, prompt_phones, reference, speed=1, sample_steps=None, cfg_rate=None):
         """Accept raw spec/mel with prompt tokens, or encoded features/ge/mel without them."""
         from .GPT_SoVITS.SoVITS.module.audio import denorm_spec
@@ -126,7 +129,13 @@ class Sovits:
         mel = synthesize_v5_mel(
             self.vq_model, features, target, reference["mel"], sample_steps, cfg_rate,
         )
-        return self.vocoder(denorm_spec(mel).to(features.dtype))[0, 0]
+        mel = denorm_spec(mel).to(features.dtype)
+        if mel.is_cuda and self.vq_model.cfm.use_cuda_graph:
+            weight = next(self.vocoder.parameters())
+            key = ("vocoder", tuple(mel.shape), weight.data_ptr(), weight.device, weight.dtype)
+            with self.vq_model.cfm.graph_context(mel.device, mel.dtype) as runtime:
+                return runtime.call(key, lambda value: (self.vocoder(value),), (mel,))[0][0, 0]
+        return self.vocoder(mel)[0, 0]
 
 def get_hash_from_file(sovits_path):
     with open(sovits_path, "rb") as f:

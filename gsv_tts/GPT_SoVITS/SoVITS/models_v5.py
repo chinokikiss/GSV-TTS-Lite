@@ -7,6 +7,7 @@ from .module import modules
 from .module.quantize import ResidualVectorQuantizer
 from .module.flow_matching import CFM, V5_VERSIONS
 from .module.dit import DiT
+from .module.cuda_graph import release_graph_tensors
 
 
 class WNEncoder(nn.Module):
@@ -63,20 +64,39 @@ class SynthesizerTrnV5(nn.Module):
         self.wns1 = WNEncoder(512, gin_channels)
         self.linear_mel = nn.Conv1d(512, 100, 1)
         self.cfm = CFM(DiT())
+        self.cfm.graph_runtime.watch(self)
+
+    def _apply(self, fn, recurse=True):
+        self.cfm.clear_runtime_cache()
+        return super()._apply(fn, recurse)
 
     @torch.inference_mode()
     def decode_encp(self, codes, text, refer=None, ge=None, speed=1):
+        if ge is None and refer is None:
+            raise ValueError("refer is required when ge is not provided")
+        frames = codes.size(2) * 4
+        if speed != 1:
+            frames = int(frames / speed) + 1
+        lengths = torch.full((1,), frames, dtype=torch.long, device=codes.device)
+        if not codes.is_cuda or not self.cfm.use_cuda_graph:
+            return self._decode_encp(codes, text, refer, ge, speed, lengths)
+        reference = ge is None
+        condition = refer if reference else ge
+        key = ("encoder", tuple(codes.shape), tuple(text.shape), tuple(condition.shape), reference, float(speed))
+        def forward(tokens, phones, conditioning, mask_lengths):
+            return self._decode_encp(tokens, phones, conditioning if reference else None, None if reference else conditioning, speed, mask_lengths)
+        with self.cfm.graph_context(condition.device, condition.dtype) as runtime:
+            return runtime.call(key, forward, (codes, text, condition, lengths), lambda: release_graph_tensors(self))
+
+    def _decode_encp(self, codes, text, refer, ge, speed, y_lengths):
         if ge is None:
-            if refer is None:
-                raise ValueError("refer is required when ge is not provided")
             refer_mask = torch.ones_like(refer[:, :1])
             ge = self.ref_enc(refer[:, :704] * refer_mask, refer_mask)
-        y_length = codes.size(2) * 4
-        if speed != 1:
-            y_length = int(y_length / speed) + 1
-        y_lengths = torch.LongTensor([y_length]).to(codes.device)
+        quantized = torch.zeros((), device=codes.device)
+        for index, indices in enumerate(codes):
+            quantized = quantized + self.quantizer.vq.layers[index].decode(indices)
         quantized = F.interpolate(
-            self.quantizer.decode(codes), scale_factor=2, mode="nearest"
+            quantized, scale_factor=2, mode="nearest"
         )
         x = self.enc_p.infer(quantized, text, ge, speed, return_features=True)
         x = F.interpolate(self.bridge(x), scale_factor=2, mode="nearest")
