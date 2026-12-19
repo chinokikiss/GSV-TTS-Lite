@@ -22,7 +22,7 @@ import httpx
 base = "http://localhost:9880"
 response = httpx.post(f"{base}/tts", json={
     "text": "你好，欢迎使用语音合成服务。",
-    "ref_audio_path": "examples/AnAn.ogg",
+    "ref_audio_path": "AnAn.ogg",
     "prompt_text": "ちが……ちがう。レイア、貴様は間違っている。",
 }, timeout=120)
 response.raise_for_status()
@@ -44,7 +44,8 @@ Path("hello.wav").write_bytes(response.content)
 
 - **`/tts`** 使用 `ref_audio_path`，这段音频同时用于音色参考和提示。需要混合额外的音色参考时，用 POST JSON 传 `aux_ref_audio_paths` 列表，服务会给各段参考音频相同的权重。
 - **`/tts/single`、`/tts/batched` 和 `/tts/stream`** 分别接收 `speaker_audio`（音色参考）和 `prompt_audio`（提示音频）。两者可以使用同一个文件。`prompt_text` 填写提示音频里实际说的话，待合成的内容放在 `text` 或 `texts` 中。
-- 音频字段仅接受服务端本地文件路径。`/tts` 的相对路径从服务启动目录解析，其余合成接口优先从 Lite 项目根目录解析。
+- 本地音频路径默认限制在项目的 `examples/` 目录内，相对路径相对于该目录，因此示例使用 `AnAn.ogg`。目录外的绝对路径、父目录穿越和指向目录外的符号链接都会被拒绝。
+- 使用自定义参考音频目录时，在启动 API 前设置 `GSV_REFERENCE_AUDIO_ROOT`，将其指向实际存放参考音频的目录。PowerShell 示例：`$env:GSV_REFERENCE_AUDIO_ROOT = "D:\tts-reference"`。此配置会替换默认目录，而不是追加目录。需要保持旧版 `examples/AnAn.ogg` 路径写法时，将变量设为 Lite 项目根目录。
 - **自动识别提示词**需要安装可用的 `qwen_asr` 并以 `--use_asr` 启动。服务成功加载 Qwen3-ASR 后，`prompt_text` 可以省略或留空。默认启动方式下，请直接提供提示词。
 
 ### 🎛️ 每次请求可以用不同的模型吗？
@@ -74,8 +75,8 @@ base = "http://localhost:9880"
 with httpx.Client(base_url=base, timeout=120) as client:
     response = client.post("/tts/batched", json={
         "texts": ["第一段台词，准备开始。", "第二段台词，欢迎回来。"],
-        "speaker_audio": "examples/AnAn.ogg",
-        "prompt_audio": "examples/AnAn.ogg",
+        "speaker_audio": "AnAn.ogg",
+        "prompt_audio": "AnAn.ogg",
         "prompt_text": "ちが……ちがう。レイア、貴様は間違っている。",
         "return_subtitles": True,
     })
@@ -117,8 +118,8 @@ import httpx
 
 with httpx.stream("POST", "http://localhost:9880/tts/stream", json={
     "text": "边生成边接收，第一段音频到了就可以开始处理。",
-    "speaker_audio": "examples/AnAn.ogg",
-    "prompt_audio": "examples/AnAn.ogg",
+    "speaker_audio": "AnAn.ogg",
+    "prompt_audio": "AnAn.ogg",
     "prompt_text": "ちが……ちがう。レイア、貴様は間違っている。",
 }, timeout=120) as response:
     response.raise_for_status()

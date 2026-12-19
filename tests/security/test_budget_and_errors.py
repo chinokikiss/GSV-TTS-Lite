@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -97,6 +98,50 @@ def test_budget_is_shared_across_fetch_audio_calls(tmp_path):
     assert shared.peak_in_flight >= 1
 
 
+def test_cancel_after_slot_dequeue_does_not_double_decrement_waiting():
+    """A cancelled waiter must not decrement waiting twice after release dequeues it."""
+    budget = sd.DownloadBudget(1)
+
+    async def scenario():
+        await budget.acquire(1)  # hold the only slot
+        waiter = asyncio.create_task(budget.acquire(1))
+        await asyncio.sleep(0)  # let the waiter register
+
+        assert budget.waiting == 1
+        budget.release()  # dequeues waiter and schedules _grant, but does not run it yet
+        waiter.cancel()  # cancel after dequeue, before the grant callback runs
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        # _grant sees the cancelled future and returns the transferred slot.
+        await asyncio.sleep(0)
+        assert budget.waiting == 0
+        assert budget.in_flight == 0
+
+    asyncio.run(scenario())
+
+
+def test_cancel_while_still_queued_removes_waiter_once():
+    budget = sd.DownloadBudget(1)
+
+    async def scenario():
+        await budget.acquire(1)
+        waiter = asyncio.create_task(budget.acquire(1))
+        await asyncio.sleep(0)
+        assert budget.waiting == 1
+
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert budget.waiting == 0
+        assert budget.in_flight == 1
+
+        budget.release()
+        assert budget.in_flight == 0
+
+    asyncio.run(scenario())
+
+
 def test_default_shared_budget_is_reused_across_instances():
     left = sd.shared_budget(4)
     right = sd.shared_budget(4)
@@ -105,9 +150,148 @@ def test_default_shared_budget_is_reused_across_instances():
     assert left is not other
 
 
+def test_shared_budget_creation_is_thread_safe():
+    limit = 97  # unique key so this test exercises first-use initialization
+    barrier = threading.Barrier(12)
+    budgets = [None] * 12
+
+    def worker(index: int) -> None:
+        barrier.wait()
+        budgets[index] = sd.shared_budget(limit)
+
+    threads = [
+        threading.Thread(target=worker, args=(index,))
+        for index in range(len(budgets))
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(5.0)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert all(budget is budgets[0] for budget in budgets)
+
+
 def test_fetcher_uses_shared_budget_by_default():
     fetcher = sd.SecureFetcher(policy=make_policy(max_concurrency=3))
     assert fetcher.budget is sd.shared_budget(3)
+
+
+def test_budget_is_process_wide_across_event_loops(tmp_path):
+    """Three threads, three event loops, one budget of 1: never two in flight."""
+    budget = sd.DownloadBudget(1)
+    policy = make_policy(max_concurrency=1, total_timeout=10.0, queue_timeout=5.0)
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
+
+    def worker() -> None:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            with lock:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+            try:
+                await asyncio.sleep(0.4)
+            finally:
+                with lock:
+                    state["active"] -= 1
+            return httpx.Response(
+                200, headers={"content-type": "audio/wav"}, content=WAV
+            )
+
+        async def run() -> None:
+            await sd.fetch_audio(
+                "http://audio.example/ref.wav",
+                policy=policy,
+                download_dir=tmp_path,
+                resolver=resolve_public,
+                transport=lambda _p: httpx.MockTransport(handler),
+                budget=budget,
+            )
+
+        asyncio.run(run())
+
+    threads = [threading.Thread(target=worker) for _ in range(3)]
+    started = time.perf_counter()
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(15.0)
+    elapsed = time.perf_counter() - started
+
+    assert all(not thread.is_alive() for thread in threads), "a worker did not finish"
+    assert state["peak"] == 1, f"across event loops the peak was {state['peak']} (limit 1)"
+    assert elapsed >= 1.0, "three 0.4s transfers with a limit of 1 must serialize"
+    assert budget.in_flight == 0
+    assert budget.waiting == 0
+
+
+# -- max_waiting semantics --------------------------------------------------------------
+
+
+def test_max_waiting_zero_allows_immediate_start(tmp_path):
+    """max_waiting=0 forbids *waiting*, not starting when a slot is free."""
+    budget = sd.DownloadBudget(1)
+    state = {"active": 0, "peak": 0}
+    release = asyncio.Event()
+
+    async def scenario() -> None:
+        fetched = await sd.fetch_audio(
+            "http://audio.example/ref.wav",
+            policy=make_policy(max_waiting=0),
+            download_dir=tmp_path,
+            resolver=resolve_public,
+            transport=hanging_transport(release, state),
+            budget=budget,
+        )
+        assert fetched.bytes_written == len(WAV)
+
+    async def run() -> None:
+        task = asyncio.create_task(scenario())
+        await asyncio.sleep(0.1)
+        release.set()
+        await task
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5.0))
+    assert budget.in_flight == 0
+
+
+def test_max_waiting_zero_rejects_when_all_slots_busy(tmp_path):
+    budget = sd.DownloadBudget(1)
+    policy = make_policy(max_waiting=0)
+
+    async def scenario() -> tuple[str, float]:
+        release = asyncio.Event()
+        state = {"active": 0, "peak": 0}
+        transport = hanging_transport(release, state)
+        holder = asyncio.create_task(
+            sd.fetch_audio(
+                "http://audio.example/hold.wav",
+                policy=policy,
+                download_dir=tmp_path,
+                resolver=resolve_public,
+                transport=transport,
+                budget=budget,
+            )
+        )
+        await asyncio.sleep(0.1)
+        started = time.perf_counter()
+        with pytest.raises(sd.RemoteFetchFailed) as excinfo:
+            await sd.fetch_audio(
+                "http://audio.example/wait.wav",
+                policy=policy,
+                download_dir=tmp_path,
+                resolver=resolve_public,
+                transport=transport,
+                budget=budget,
+            )
+        elapsed = time.perf_counter() - started
+        release.set()
+        await holder
+        return str(excinfo.value), elapsed
+
+    detail, elapsed = asyncio.run(asyncio.wait_for(scenario(), timeout=5.0))
+    assert "queue is full" in detail
+    assert elapsed < 0.5
 
 
 # -- 2. queue wait counts against the deadline ------------------------------------------

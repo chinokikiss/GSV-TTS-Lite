@@ -30,11 +30,13 @@ import os
 import socket
 import ssl
 import tempfile
+import threading
 import uuid
-import weakref
+from collections import deque
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
-from typing import Awaitable, Callable, Iterable
+from typing import Awaitable, Callable, Deque, Iterable
 from urllib.parse import urljoin
 
 import httpx
@@ -44,6 +46,13 @@ log = logging.getLogger(__name__)
 DEFAULT_SCHEMES = ("http", "https")
 DEFAULT_SUFFIXES = {".wav", ".mp3", ".ogg", ".flac", ".m4a", ".opus", ".aac"}
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+# Addresses that are globally routable by IANA rules but belong to cloud/platform
+# services that must never be reachable through this feature.
+#   168.63.129.16  Azure WireServer (VM Agent <-> platform, TCP 80) and Azure DNS.
+# ``is_global`` is True for this address, so an address-class check alone lets it
+# through; the explicit denylist is what stops it. Pass ``blocked_networks=()`` to
+# override.
+DEFAULT_BLOCKED_NETWORKS = ("168.63.129.16/32",)
 
 
 class RemoteAudioError(Exception):
@@ -82,13 +91,17 @@ class RemoteFetchFailed(RemoteAudioError):
 
 
 class DownloadBudget:
-    """Process-wide concurrency budget for outbound audio downloads.
+    """Process-wide admission control for outbound audio downloads.
 
-    Slots are tracked per running event loop because asyncio primitives are loop-bound.
-    Fetchers built without an explicit budget share the budget for their limit, so
-    ``max_concurrency`` bounds transfers across the whole process instead of one
-    ``SecureFetcher`` instance — ``fetch_audio()`` creates a fetcher per call, so a
-    per-instance semaphore would bound nothing.
+    Slots are counted under a thread lock and waiters are asyncio futures registered
+    against their own event loop, so one budget can be shared by several threads that
+    each run a different event loop (e.g. embedded servers, test harnesses, thread-per-
+    loop workers). Fetchers built without an explicit budget share the budget for their
+    limit, so ``max_concurrency`` bounds transfers across the whole process instead of
+    one ``SecureFetcher`` instance.
+
+    ``max_waiting`` bounds the wait queue only when no slot is free: a request that can
+    start immediately is never rejected, even with ``max_waiting=0``.
 
     A multi-process deployment (``uvicorn --workers N``) gets N independent budgets;
     a cluster-wide cap has to come from the ingress / egress layer, not from here.
@@ -96,52 +109,94 @@ class DownloadBudget:
 
     def __init__(self, limit: int) -> None:
         self.limit = max(1, int(limit))
-        self._slots: weakref.WeakKeyDictionary[
-            asyncio.AbstractEventLoop, asyncio.Semaphore
-        ] = weakref.WeakKeyDictionary()
+        self._lock = threading.Lock()
+        self._waiters: Deque[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = deque()
         self.in_flight = 0
         self.peak_in_flight = 0
         self.waiting = 0
         self.peak_waiting = 0
 
-    def _semaphore(self) -> asyncio.Semaphore:
-        loop = asyncio.get_running_loop()
-        semaphore = self._slots.get(loop)
-        if semaphore is None:
-            semaphore = asyncio.Semaphore(self.limit)
-            self._slots[loop] = semaphore
-        return semaphore
-
     async def acquire(self, max_waiting: int) -> None:
-        if max_waiting >= 0 and self.waiting >= max_waiting:
-            raise RemoteFetchFailed(
-                f"download queue is full ({self.waiting} waiting, limit {max_waiting})"
-            )
-        self.waiting += 1
-        self.peak_waiting = max(self.peak_waiting, self.waiting)
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if self.in_flight < self.limit:
+                self.in_flight += 1
+                self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
+                return
+            if max_waiting >= 0 and self.waiting >= max_waiting:
+                raise RemoteFetchFailed(
+                    f"download queue is full ({self.waiting} waiting, limit {max_waiting})"
+                )
+            future: asyncio.Future[None] = loop.create_future()
+            waiter = (loop, future)
+            self._waiters.append(waiter)
+            self.waiting += 1
+            self.peak_waiting = max(self.peak_waiting, self.waiting)
+
         try:
-            await self._semaphore().acquire()
-        finally:
-            self.waiting -= 1
-        self.in_flight += 1
-        self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
+            await future
+        except BaseException:
+            with self._lock:
+                handed_off = future.done() and not future.cancelled()
+                if not handed_off:
+                    try:
+                        self._waiters.remove(waiter)
+                    except ValueError:
+                        # release() already dequeued this waiter and accounted for it.
+                        pass
+                    else:
+                        # Only the task that removes a queued waiter decrements waiting.
+                        self.waiting -= 1
+            if handed_off:
+                # the slot was transferred to us just as we were cancelled: pass it on
+                self.release()
+            raise
 
     def release(self) -> None:
-        self.in_flight -= 1
-        self._semaphore().release()
+        while True:
+            with self._lock:
+                if self.in_flight <= 0:
+                    raise RuntimeError("download budget released without an acquired slot")
+                if not self._waiters:
+                    self.in_flight -= 1
+                    return
+                loop, future = self._waiters.popleft()
+                self.waiting -= 1
+                if future.cancelled() or loop.is_closed():
+                    continue
+
+            try:
+                loop.call_soon_threadsafe(self._grant, future)
+                return
+            except RuntimeError:
+                # The loop may close after is_closed() but before scheduling. Skip it
+                # iteratively so a long run of stale waiters cannot grow the call stack.
+                continue
+
+    def _grant(self, future: asyncio.Future[None]) -> None:
+        if future.done():
+            # cancelled after handoff: the slot must go to the next waiter
+            self.release()
+            return
+        future.set_result(None)
 
 
 _BUDGETS: dict[int, DownloadBudget] = {}
+_BUDGETS_LOCK = threading.Lock()
 
 
 def shared_budget(limit: int) -> DownloadBudget:
     """Return the process-wide budget for *limit* (one per distinct limit value)."""
     key = max(1, int(limit))
-    budget = _BUDGETS.get(key)
-    if budget is None:
-        budget = DownloadBudget(key)
-        _BUDGETS[key] = budget
-    return budget
+    # fetch_audio() can be entered from several threads/event loops. Protect the
+    # check-create-store sequence so concurrent first callers cannot get separate
+    # budgets for the same configured concurrency limit.
+    with _BUDGETS_LOCK:
+        budget = _BUDGETS.get(key)
+        if budget is None:
+            budget = DownloadBudget(key)
+            _BUDGETS[key] = budget
+        return budget
 
 
 @dataclass(frozen=True)
@@ -168,6 +223,7 @@ class RemoteAudioPolicy:
     max_concurrency: int = 8
     max_waiting: int = 32
     tls_ca_file: str | None = None
+    blocked_networks: tuple[str, ...] = DEFAULT_BLOCKED_NETWORKS
 
     def host_trusted(self, host: str) -> bool:
         return host.lower().rstrip(".") in self.allowed_hosts
@@ -196,7 +252,8 @@ def _split_host_port(url: httpx.URL) -> tuple[str, int]:
     host = url.host
     if not host:
         raise RemoteAccessDenied("URL has no host")
-    port = url.port or (443 if url.scheme == "https" else 80)
+    default_port = 443 if url.scheme == "https" else 80
+    port = url.port if url.port is not None else default_port
     return host, int(port)
 
 
@@ -214,6 +271,31 @@ def _ip_is_public(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> boo
     if address.is_multicast or address.is_reserved or address.is_unspecified:
         return False
     return address.is_global
+
+
+@lru_cache(maxsize=32)
+def _parse_networks(spec: tuple[str, ...]) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    return tuple(ipaddress.ip_network(entry.strip(), strict=False) for entry in spec if entry.strip())
+
+
+def _address_blocked(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+) -> bool:
+    """True when *address* (or an address embedded in an IPv6 form) is denylisted."""
+    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [address]
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            candidates.append(address.ipv4_mapped)
+        if address.sixtofour is not None:
+            candidates.append(address.sixtofour)
+        if address.teredo is not None:
+            candidates.extend(address.teredo)
+    for candidate in candidates:
+        for network in networks:
+            if candidate.version == network.version and candidate in network:
+                return True
+    return False
 
 
 Resolver = Callable[[str, int], Awaitable[list[str]]]
@@ -272,6 +354,12 @@ class SecureFetcher:
         resolved = [ipaddress.ip_address(a) for a in addresses]
         if not resolved:
             raise RemoteFetchFailed(f"no address for {host}")
+        blocked = _parse_networks(policy.blocked_networks)
+        for address in resolved:
+            if _address_blocked(address, blocked):
+                raise RemoteAccessDenied(
+                    f"{host} resolves to a blocked platform address {address}"
+                )
         trusted = policy.host_trusted(host)
         if not policy.allow_private_network and not trusted:
             for address in resolved:
@@ -291,13 +379,16 @@ class SecureFetcher:
     # -- transport ----------------------------------------------------------------
 
     def _build_request(self, url: httpx.URL, host: str, ip: str) -> httpx.Request:
+        default_port = 443 if url.scheme == "https" else 80
+        port = url.port if url.port is not None else default_port
         pinned = httpx.URL(
             scheme=url.scheme,
             host=ip,
-            port=url.port or (443 if url.scheme == "https" else 80),
+            port=port,
             raw_path=url.raw_path,
         )
-        host_header = host if url.port in (None, 80, 443) else f"{host}:{url.port}"
+        # netloc preserves IPv6 brackets and only omits the scheme's default port.
+        host_header = url.netloc.decode("ascii")
         return httpx.Request(
             "GET",
             pinned,
@@ -324,17 +415,15 @@ class SecureFetcher:
     def client(self, pinned: httpx.URL) -> httpx.AsyncClient:
         """Build the HTTP client used for one hop.
 
-        Proxies are unsupported by design. ``trust_env=False`` and ``proxy=None`` keep the
-        Windows registry / environment proxy out of the request path, and an explicit
-        pinned transport is always supplied so no proxy mount can replace it. A proxy would
-        resolve the hostname itself, which defeats connection pinning and re-opens the
-        DNS-rebinding window.
+        Proxies are unsupported by design. ``trust_env=False`` keeps ambient
+        environment / platform proxy configuration out of the request path, and an explicit
+        pinned transport is always supplied. A proxy would resolve the hostname itself,
+        which defeats connection pinning and re-opens the DNS-rebinding window.
         """
         return httpx.AsyncClient(
             transport=self._transport(pinned),
             follow_redirects=False,
             trust_env=False,
-            proxy=None,
             timeout=httpx.Timeout(self.policy.read_timeout, connect=self.policy.connect_timeout),
         )
 
@@ -350,7 +439,7 @@ class SecureFetcher:
             )
         except asyncio.TimeoutError as exc:
             raise RemoteFetchFailed(
-                f"total timeout {self.policy.total_timeout}s exceeded for {url}"
+                f"total timeout {self.policy.total_timeout}s exceeded"
             ) from exc
 
     async def _fetch_with_slot(self, url: str, hops: list[str]) -> FetchedAudio:
@@ -399,7 +488,11 @@ class SecureFetcher:
                             raise RemoteFetchFailed(f"upstream status {response.status_code}")
                         return await self._spool(response, current, host, hops)
                 except httpx.HTTPError as exc:
-                    raise RemoteFetchFailed(f"transport failure for {host}: {exc}") from exc
+                    # HTTPX exception text can contain the full URL, including signed
+                    # query parameters. Keep diagnostics useful without logging secrets.
+                    raise RemoteFetchFailed(
+                        f"transport failure for {host}: {type(exc).__name__}"
+                    ) from None
 
         raise RemoteAccessDenied("redirect budget exhausted")
 

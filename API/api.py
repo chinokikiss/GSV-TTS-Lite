@@ -5,6 +5,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import sys
 import threading
 import uuid
@@ -20,6 +21,7 @@ if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 from API.audio import encode_clips, pack_audio, prompt_transcript
+from API.audio_inputs import AudioSession
 from API.schemas import APIV2Request, BatchedRequest, SingleRequest, StreamRequest
 
 output_dir = project_root / "output"
@@ -149,18 +151,9 @@ async def set_sovits_weights(weights_path: str = None):
     return await set_default("sovits_model", weights_path, sovits_cache, tts.load_sovits_model)
 
 
-def local_audio(value, base=None):
-    path = Path(value)
-    if base is not None and not path.is_absolute() and (base / path).is_file():
-        path = base / path
-    if not path.is_file():
-        raise HTTPException(400, f"Audio file not found: {value}")
-    return str(path.resolve())
-
-
-async def voice_inputs(request):
-    speaker = local_audio(request.speaker_audio, project_root)
-    prompt = local_audio(request.prompt_audio, project_root)
+async def voice_inputs(request, session):
+    speaker = await session.resolve(request.speaker_audio)
+    prompt = await session.resolve(request.prompt_audio)
     return speaker, prompt, await prompt_transcript(request.prompt_text, prompt, asr)
 
 
@@ -177,8 +170,9 @@ def save_clip(clip):
 
 @app.post("/tts/single")
 async def single(request: SingleRequest):
-    voice = await voice_inputs(request)
-    clip = await infer(tts.infer, voice, **options(request))
+    async with AudioSession() as session:
+        voice = await voice_inputs(request, session)
+        clip = await infer(tts.infer, voice, **options(request))
     return {
         "success": True,
         "audio_len": clip.audio_len_s,
@@ -190,12 +184,13 @@ async def single(request: SingleRequest):
 @app.post("/tts/batch")
 @app.post("/tts/batched")
 async def batched(request: BatchedRequest):
-    voice = await voice_inputs(request)
-    clips = await infer(
-        tts.infer_batched,
-        voice,
-        **options(request),
-    )
+    async with AudioSession() as session:
+        voice = await voice_inputs(request, session)
+        clips = await infer(
+            tts.infer_batched,
+            voice,
+            **options(request),
+        )
     result = {
         "success": True,
         "count": len(clips),
@@ -239,27 +234,33 @@ async def stream_clips(voice, media_type=None, **args):
 @app.post("/tts/stream")
 async def stream(request: StreamRequest):
     args = options(request)
-    voice = await voice_inputs(request)
+    session = AudioSession()
+    try:
+        voice = await voice_inputs(request, session)
+    except BaseException:
+        session.cleanup()
+        raise
 
     async def events():
         duration = 0
         try:
-            async for clip in stream_clips(voice, **args, debug=False):
-                duration = clip.audio_len_s
-                data = {
-                    "audio": base64.b64encode(clip.audio_data.tobytes()).decode(),
-                    "sample_rate": clip.samplerate,
-                    "duration": clip.audio_len_s,
-                    "subtitles": clip.subtitles,
-                    "text": clip.orig_text,
-                }
-                yield f"event: audio\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+            async with aclosing(stream_clips(voice, **args, debug=False)) as clips:
+                async for clip in clips:
+                    duration = clip.audio_len_s
+                    data = {
+                        "audio": base64.b64encode(clip.audio_data.tobytes()).decode(),
+                        "sample_rate": clip.samplerate,
+                        "duration": clip.audio_len_s,
+                        "subtitles": clip.subtitles,
+                        "text": clip.orig_text,
+                    }
+                    yield f"event: audio\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
             yield f"event: done\ndata: {json.dumps({'total_duration': duration})}\n\n"
         except Exception as exc:
             yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"
 
     return StreamingResponse(
-        events(),
+        session.manage_stream(events()),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -300,12 +301,18 @@ async def tts_post(request: APIV2Request):
         cut_mute=request.fragment_interval,
         cut_minlen=CUT_METHOD2MINLEN[request.text_split_method],
     )
-    reference = local_audio(request.ref_audio_path)
-    speaker = reference
-    if request.aux_ref_audio_paths:
-        speaker = {reference: 1.0}
-        speaker.update({local_audio(path): 1.0 for path in request.aux_ref_audio_paths})
-    transcript = await prompt_transcript(request.prompt_text, reference, asr)
+    session = AudioSession()
+    try:
+        reference = await session.resolve(request.ref_audio_path)
+        speaker = reference
+        if request.aux_ref_audio_paths:
+            speaker = {reference: 1.0}
+            for path in request.aux_ref_audio_paths:
+                speaker[await session.resolve(path)] = 1.0
+        transcript = await prompt_transcript(request.prompt_text, reference, asr)
+    except BaseException:
+        session.cleanup()
+        raise
     voice = speaker, reference, transcript
     if request.streaming_mode:
         parts = stream_clips(
@@ -320,8 +327,13 @@ async def tts_post(request: APIV2Request):
             boost_first_chunk=request.streaming_mode == 1,
             debug=False,
         )
-        first = await anext(parts, None)
+        try:
+            first = await anext(parts, None)
+        except BaseException:
+            session.cleanup()
+            raise
         if first is None:
+            session.cleanup()
             raise HTTPException(500, "TTS produced no audio")
 
         async def chunks():
@@ -330,28 +342,32 @@ async def tts_post(request: APIV2Request):
                 async for part in parts:
                     yield part
 
-        return StreamingResponse(chunks(), media_type=f"audio/{request.media_type}")
-    if request.batch_infer:
-        clips = await infer(
-            tts.infer_batched,
-            voice,
-            **args,
-            **split,
-            texts=request.text,
+        return StreamingResponse(
+            session.manage_stream(chunks()),
+            media_type=f"audio/{request.media_type}",
         )
-        if not clips:
-            raise HTTPException(500, "tts failed")
-        rate, audio = clips[0].samplerate, np.concatenate([c.audio_data for c in clips])
-    else:
-        clip = await infer(
-            tts.infer,
-            voice,
-            **args,
-            text=request.text,
-        )
-        rate, audio = clip.samplerate, clip.audio_data
-    encoded = await asyncio.to_thread(pack_audio, audio, rate, request.media_type)
-    return Response(encoded, media_type=f"audio/{request.media_type}")
+    async with session:
+        if request.batch_infer:
+            clips = await infer(
+                tts.infer_batched,
+                voice,
+                **args,
+                **split,
+                texts=request.text,
+            )
+            if not clips:
+                raise HTTPException(500, "tts failed")
+            rate, audio = clips[0].samplerate, np.concatenate([c.audio_data for c in clips])
+        else:
+            clip = await infer(
+                tts.infer,
+                voice,
+                **args,
+                text=request.text,
+            )
+            rate, audio = clip.samplerate, clip.audio_data
+        encoded = await asyncio.to_thread(pack_audio, audio, rate, request.media_type)
+        return Response(encoded, media_type=f"audio/{request.media_type}")
 
 
 @app.get("/tts")
@@ -389,10 +405,20 @@ async def tts_v2_get(
 
 @app.get("/audio/{filename}")
 async def get_audio(filename: str):
-    """获取生成的音频文件"""
-    file_path = output_dir / filename
-    if not file_path.exists():
-        raise HTTPException(status_code=404, detail="文件未找到")
+    """Return only a generated UUID-named audio file inside output_dir."""
+    # save_clip() is the only producer and always emits this exact format. A strict
+    # allowlist rejects both POSIX separators and Windows backslash/drive traversal.
+    if re.fullmatch(r"tts_[0-9a-f]{32}\.wav", filename) is None:
+        raise HTTPException(status_code=404, detail="file not found")
+
+    output_root = output_dir.resolve()
+    try:
+        file_path = (output_root / filename).resolve(strict=True)
+        file_path.relative_to(output_root)
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(status_code=404, detail="file not found") from None
+    if not file_path.is_file():
+        raise HTTPException(status_code=404, detail="file not found")
     return FileResponse(file_path, media_type="audio/wav")
 
 
