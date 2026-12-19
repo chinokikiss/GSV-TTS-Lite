@@ -25,7 +25,7 @@ dependencies = [
     "safetensors",
     "numpy",
     "py3langid",
-    "yasbd-lib==1.0.6",
+    "yasbd-lib>=1.1.0,<2.0",
     "onnxruntime",
     "soundfile",
     "requests",

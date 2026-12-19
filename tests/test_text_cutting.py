@@ -91,22 +91,27 @@ class TextCuttingTests(unittest.TestCase):
                     result = "".join(cut_text(text, minimum))
                     self.assertEqual(re.sub(r"\s+", "", result), re.sub(r"\s+", "", text))
 
-    @unittest.expectedFailure
-    def test_known_all_caps_starter_should_preserve_time(self):
-        # Remaining yasbd 1.0.6 boundary issue, tracked in GSV-TTS-Lite #35.
-        # Existing colon cutting exposes the missed boundary after Blvd.
-        text = "Our office is on Sunset Blvd. NASA staff work from 9:00 a.m. to 5:00 p.m."
-        self.assertEqual(cut_text(text), [
-            "Our office is on Sunset Blvd. ",
-            "NASA staff work from 9:00 a.m. to 5:00 p.m.",
-        ])
+    def test_all_caps_starter_preserves_time(self):
+        # GSV-TTS-Lite #35: a missed boundary exposes the colon cutting rule.
+        following = "NASA staff work from 9:00 a.m. to 5:00 p.m."
+        for street in ("Sunset Blvd.", "1600 Pennsylvania Ave.", "Oak Rd."):
+            with self.subTest(street=street):
+                first = f"Our office is on {street} "
+                text = first + following
+                self.assertEqual(seg.segment(text), [first, following])
+                self.assertEqual(cut_text(text), [first, following])
 
-    @unittest.expectedFailure
-    def test_known_compact_list_should_keep_labels_with_items(self):
-        # The default minimum length masks this raw boundary issue.
-        self.assertEqual(seg.segment("a. Alpha b. Beta c. Gamma"), [
-            "a. Alpha ", "b. Beta ", "c. Gamma",
-        ])
+    def test_compact_list_keeps_labels_with_items(self):
+        # Check raw boundaries and small minimum lengths: the default merges
+        # this short list and would hide misplaced labels (GSV-TTS-Lite #35).
+        text = "a. Alpha b. Beta c. Gamma"
+        for suffix in ("", ".", " ", "\n", ".\n", "\r\n", "\t", "\n\n"):
+            expected = ["a. Alpha ", "b. Beta ", "c. Gamma" + suffix]
+            with self.subTest(suffix=repr(suffix)):
+                self.assertEqual(seg.segment(text + suffix), expected)
+                for minimum in (0, 1):
+                    with self.subTest(minimum=minimum):
+                        self.assertEqual(cut_text(text + suffix, minimum), expected)
 
 
 if __name__ == "__main__":
