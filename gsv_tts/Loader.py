@@ -7,6 +7,7 @@ from io import BytesIO
 from safetensors.torch import load_model
 
 from .Config import Config
+from ._paths import contained_file
 from .GPT_SoVITS.SoVITS.models import SynthesizerTrn
 from .GPT_SoVITS.GPT.t2s_model import Text2SemanticDecoder
 from .GPT_SoVITS import utils
@@ -85,7 +86,9 @@ def load_sovits(sovits_path):
 
 def get_sovits_weights(sovits_path, tts_config: Config):
     if os.path.isdir(sovits_path):
-        with open(os.path.join(sovits_path, "hps.json"), "r") as f:
+        hps_path = contained_file(sovits_path, "hps.json")
+        weights_path = contained_file(sovits_path, "model.safetensors")
+        with open(hps_path, "r") as f:
             hps = json.load(f)
         hps = utils.DictToAttrRecursive(hps)
 
@@ -100,7 +103,7 @@ def get_sovits_weights(sovits_path, tts_config: Config):
         vq_model.dec.remove_weight_norm()
         vq_model = vq_model.to_empty(device=tts_config.device)
         vq_model = vq_model.to(tts_config.dtype)
-        load_model(vq_model, os.path.join(sovits_path, "model.safetensors"))
+        load_model(vq_model, weights_path)
     else:
         dict_s2, version = load_sovits(sovits_path)
         
@@ -142,7 +145,9 @@ def get_gpt_weights(gpt_path, tts_config: Config):
         decoder_class = Text2SemanticDecoder
 
     if os.path.isdir(gpt_path):
-        with open(os.path.join(gpt_path, "config.json"), "r") as f:
+        config_path = contained_file(gpt_path, "config.json")
+        weights_path = contained_file(gpt_path, "model.safetensors")
+        with open(config_path, "r") as f:
             config = json.load(f)
 
         with torch.device("meta"):
@@ -150,7 +155,7 @@ def get_gpt_weights(gpt_path, tts_config: Config):
         
         t2s_model = t2s_model.to_empty(device=tts_config.device)
         t2s_model = t2s_model.to(tts_config.dtype)
-        load_model(t2s_model, os.path.join(gpt_path, "model.safetensors"))
+        load_model(t2s_model, weights_path)
     else:
         dict_s1 = load_torch_checkpoint(gpt_path, gpt_path)
         config = dict_s1["config"]
