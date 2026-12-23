@@ -16,6 +16,7 @@ from pathlib import Path
 import httpx
 import numpy as np
 import pytest
+from fastapi import HTTPException
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -216,7 +217,7 @@ def test_enabled_but_denied_url_returns_public_detail_and_no_internal_text(
                 return await client.post("/tts/single", json=payload)
 
         response = asyncio.run(run())
-    assert response.status_code == 400
+    assert response.status_code == 502
     assert "(ref:" in response.text
     for leak in ("127.0.0.1", "audio.example", str(probe.port), "http://"):
         assert leak not in response.text, f"{leak} leaked in {response.text}"
@@ -374,6 +375,62 @@ def test_api_source_routes_every_audio_input_through_session():
     assert "await session.resolve(path)" in api_source
     assert "secure_download.fetch_audio" in inputs_source
     assert "GSV_ALLOW_REMOTE_AUDIO" in inputs_source
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        sd.RemoteAccessDenied("private address rejected for audio.example 127.0.0.1"),
+        sd.RemoteFetchFailed("connection refused for audio.example 127.0.0.1:8080"),
+    ],
+)
+def test_policy_and_transport_failures_have_one_public_shape(audio_inputs_module, exc):
+    async def failing_fetch(*args, **kwargs):
+        raise exc
+
+    session = audio_inputs_module.AudioSession(enabled=True, fetch=failing_fetch)
+
+    async def run():
+        with pytest.raises(HTTPException) as excinfo:
+            await session.resolve("http://audio.example/ref.wav")
+        return excinfo.value
+
+    http_error = asyncio.run(run())
+    assert http_error.status_code == 502
+    detail = str(http_error.detail)
+    assert detail.startswith("remote audio unavailable (ref: ")
+    for leak in ("audio.example", "127.0.0.1", "private address", "connection refused"):
+        assert leak not in detail
+
+
+def test_stream_error_event_hides_internal_exception(api_module, monkeypatch, tmp_path):
+    allow_local_reference_root(monkeypatch, tmp_path)
+    secret = r"C:\secret\internal-model.ckpt"
+
+    async def failing_stream_clips(voice, **args):
+        raise RuntimeError(f"cannot open {secret}")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(api_module, "stream_clips", failing_stream_clips)
+    payload = {
+        "text": "hello",
+        "speaker_audio": local_wav(tmp_path),
+        "prompt_audio": local_wav(tmp_path),
+        "prompt_text": "hi",
+    }
+
+    async def run():
+        async with client_for(api_module) as client:
+            async with client.stream("POST", "/tts/stream", json=payload) as response:
+                assert response.status_code == 200
+                return "".join([chunk async for chunk in response.aiter_text()])
+
+    text = asyncio.run(run())
+    assert "event: error" in text
+    assert "audio generation failed" in text
+    assert "cannot open" not in text
+    assert secret not in text
+    assert "internal-model.ckpt" not in text
 
 def test_audio_route_rejects_windows_backslash_traversal_and_non_generated_names(
     api_module, monkeypatch, tmp_path

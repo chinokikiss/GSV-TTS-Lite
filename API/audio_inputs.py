@@ -20,6 +20,7 @@ from typing import TypeVar
 from fastapi import HTTPException
 
 from API import secure_download
+from API.path_safety import is_network_or_device_path
 
 _T = TypeVar("_T")
 
@@ -49,8 +50,10 @@ def reference_audio_root(base=None) -> Path:
         else Path(__file__).resolve().parents[1] / "examples"
     )
     try:
+        if is_network_or_device_path(candidate):
+            raise ValueError("network or device path")
         root = candidate.resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         raise HTTPException(500, "Configured reference audio root is not available") from exc
     if not root.is_dir():
         raise HTTPException(500, "Configured reference audio root is not a directory")
@@ -59,6 +62,8 @@ def reference_audio_root(base=None) -> Path:
 
 def local_audio(value, base=None):
     """Resolve a local reference file without allowing traversal or symlink escape."""
+    if is_network_or_device_path(value):
+        raise HTTPException(400, _LOCAL_AUDIO_ERROR)
     root = reference_audio_root(base)
     try:
         candidate = Path(value).expanduser()
@@ -105,10 +110,12 @@ class AudioSession:
         fetch = self._fetch or secure_download.fetch_audio
         try:
             fetched = await fetch(value, policy=policy, download_dir=self._workdir())
-        except secure_download.RemoteAccessDenied as exc:
-            raise HTTPException(400, exc.public_detail) from exc
-        except secure_download.RemoteFetchFailed as exc:
-            raise HTTPException(502, exc.public_detail) from exc
+        except secure_download.RemoteAudioError as exc:
+            # Policy denials and transport failures intentionally share one public shape.
+            # The reason stays in the server log; the caller only sees 502 + a correlation id.
+            raise HTTPException(
+                502, f"remote audio unavailable (ref: {exc.correlation_id})"
+            ) from exc
         return fetched.path
 
     def cleanup(self) -> None:

@@ -52,7 +52,19 @@ REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 # ``is_global`` is True for this address, so an address-class check alone lets it
 # through; the explicit denylist is what stops it. Pass ``blocked_networks=()`` to
 # override.
-DEFAULT_BLOCKED_NETWORKS = ("168.63.129.16/32",)
+DEFAULT_BLOCKED_NETWORKS = (
+    "168.63.129.16/32",  # Azure WireServer / Azure DNS
+    "192.88.99.0/24",    # deprecated 6to4 relay anycast
+    "192.0.0.0/24",      # IETF protocol assignments
+    "198.18.0.0/15",     # benchmarking
+    "192.0.2.0/24",      # documentation
+    "198.51.100.0/24",   # documentation
+    "203.0.113.0/24",    # documentation
+    "100.64.0.0/10",     # CGNAT
+    "64:ff9b::/96",      # NAT64 well-known prefix
+    "64:ff9b:1::/48",    # NAT64 local-use prefix
+    "2001:db8::/32",     # documentation
+)
 
 
 class RemoteAudioError(Exception):

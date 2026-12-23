@@ -5,6 +5,7 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import re
 import sys
 import threading
@@ -22,9 +23,11 @@ if str(project_root) not in sys.path:
 
 from API.audio import encode_clips, pack_audio, prompt_transcript
 from API.audio_inputs import AudioSession
+from API.path_safety import is_network_or_device_path
 from API.schemas import APIV2Request, BatchedRequest, SingleRequest, StreamRequest
 
 output_dir = project_root / "output"
+MODEL_SWITCHING_ENV = "GSV_ALLOW_MODEL_SWITCHING"
 default_models = {}
 gpt_cache = None
 sovits_cache = None
@@ -52,7 +55,7 @@ async def lifespan(app):
     global tts, asr, gpt_cache, sovits_cache
     from gsv_tts import TTS
 
-    models_dir = config.models_dir.resolve()
+    models_dir = models_root()
     output_dir.mkdir(exist_ok=True)
     tts = TTS(
         models_dir=str(models_dir),
@@ -87,13 +90,42 @@ async def lifespan(app):
 app = FastAPI(title="GSV-TTS HTTP API", lifespan=lifespan)
 
 
+_WEIGHT_PATH_ERROR = "Model path is not available within the configured models directory"
+
+
+def models_root():
+    """Return the canonical model directory; weight paths are confined to it."""
+    if is_network_or_device_path(config.models_dir):
+        raise ValueError(_WEIGHT_PATH_ERROR)
+    try:
+        root = Path(config.models_dir).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(_WEIGHT_PATH_ERROR) from exc
+    if not root.is_dir():
+        raise ValueError(_WEIGHT_PATH_ERROR)
+    return root
+
+
 def weight_path(value):
-    path = Path(value)
-    if not path.is_absolute() and (project_root / path).exists():
-        path = project_root / path
-    if not path.exists() or not value:
-        raise ValueError(f"Model path does not exist: {value}")
-    return path.resolve()
+    if not value:
+        raise ValueError("weights_path is required")
+    if is_network_or_device_path(value):
+        raise ValueError(_WEIGHT_PATH_ERROR)
+    try:
+        raw = Path(value).expanduser()
+    except (OSError, RuntimeError, TypeError) as exc:
+        raise ValueError(_WEIGHT_PATH_ERROR) from exc
+    root = models_root()
+    candidates = [raw] if raw.is_absolute() else [root / raw, project_root / raw]
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(root)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if resolved.exists():
+            return str(resolved)
+    raise ValueError(_WEIGHT_PATH_ERROR)
 
 
 def select_models(request):
@@ -137,17 +169,33 @@ async def set_default(key, weights_path, cache, load_model):
 
         await asyncio.to_thread(load)
         return {"message": "success"}
-    except Exception as exc:
-        return JSONResponse({"message": str(exc)}, status_code=400)
+    except Exception:
+        # Downstream loaders can include model paths and parser details in exceptions.
+        # Keep those in the server log; callers get a fixed message.
+        logging.exception("Failed to set default %s", key)
+        return JSONResponse({"message": "Model could not be loaded"}, status_code=400)
+
+
+def model_switching_enabled():
+    return os.environ.get(MODEL_SWITCHING_ENV, "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
 @app.get("/set_gpt_weights")
 async def set_gpt_weights(weights_path: str = None):
+    if not model_switching_enabled():
+        raise HTTPException(403, "Model switching is disabled on this server")
     return await set_default("gpt_model", weights_path, gpt_cache, tts.load_gpt_model)
 
 
 @app.get("/set_sovits_weights")
 async def set_sovits_weights(weights_path: str = None):
+    if not model_switching_enabled():
+        raise HTTPException(403, "Model switching is disabled on this server")
     return await set_default("sovits_model", weights_path, sovits_cache, tts.load_sovits_model)
 
 
@@ -256,8 +304,10 @@ async def stream(request: StreamRequest):
                     }
                     yield f"event: audio\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
             yield f"event: done\ndata: {json.dumps({'total_duration': duration})}\n\n"
-        except Exception as exc:
-            yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"
+        except Exception:
+            error_id = uuid.uuid4().hex[:12]
+            logging.exception("streaming synthesis failed [%s]", error_id)
+            yield f"event: error\ndata: {json.dumps({'error': 'audio generation failed', 'ref': error_id})}\n\n"
 
     return StreamingResponse(
         session.manage_stream(events()),

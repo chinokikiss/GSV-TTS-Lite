@@ -107,3 +107,35 @@ def test_blocked_networks_can_be_overridden_explicitly(tmp_path):
 
 def test_default_policy_blocks_wireserver():
     assert "168.63.129.16/32" in sd.RemoteAudioPolicy().blocked_networks
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "192.88.99.1",       # Python 3.13 reports is_global=True for this range
+        "100.64.0.1",
+        "192.0.2.1",
+        "198.18.0.1",
+        "64:ff9b::7f00:1",
+        "64:ff9b:1::7f00:1",
+    ],
+)
+def test_default_special_use_ranges_are_blocked(address):
+    policy = sd.RemoteAudioPolicy()
+    blocked = sd._parse_networks(policy.blocked_networks)
+    import ipaddress
+
+    assert sd._address_blocked(ipaddress.ip_address(address), blocked), address
+
+
+def test_192_88_99_1_never_reaches_transport(tmp_path):
+    reached: list[str] = []
+    fetcher = sd.SecureFetcher(
+        policy=sd.RemoteAudioPolicy(),
+        download_dir=tmp_path,
+        resolver=resolver_for(["192.88.99.1"]),
+        transport=recording_transport(reached),
+    )
+    with pytest.raises(sd.RemoteAccessDenied):
+        asyncio.run(fetcher.fetch("http://audio.example/ref.wav"))
+    assert reached == []

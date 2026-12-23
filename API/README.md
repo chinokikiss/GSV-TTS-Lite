@@ -45,23 +45,24 @@ Path("hello.wav").write_bytes(response.content)
 - **`/tts`** 使用 `ref_audio_path`，这段音频同时用于音色参考和提示。需要混合额外的音色参考时，用 POST JSON 传 `aux_ref_audio_paths` 列表，服务会给各段参考音频相同的权重。
 - **`/tts/single`、`/tts/batched` 和 `/tts/stream`** 分别接收 `speaker_audio`（音色参考）和 `prompt_audio`（提示音频）。两者可以使用同一个文件。`prompt_text` 填写提示音频里实际说的话，待合成的内容放在 `text` 或 `texts` 中。
 - 本地音频路径默认限制在项目的 `examples/` 目录内，相对路径相对于该目录，因此示例使用 `AnAn.ogg`。目录外的绝对路径、父目录穿越和指向目录外的符号链接都会被拒绝。
-- 使用自定义参考音频目录时，在启动 API 前设置 `GSV_REFERENCE_AUDIO_ROOT`，将其指向实际存放参考音频的目录。PowerShell 示例：`$env:GSV_REFERENCE_AUDIO_ROOT = "D:\tts-reference"`。此配置会替换默认目录，而不是追加目录。需要保持旧版 `examples/AnAn.ogg` 路径写法时，将变量设为 Lite 项目根目录。
+- 使用自定义参考音频目录时，在启动 API 前设置 `GSV_REFERENCE_AUDIO_ROOT`，将其指向实际存放参考音频的目录。PowerShell 示例：`$env:GSV_REFERENCE_AUDIO_ROOT = "D:\tts-reference"`。此配置会替换默认目录，而不是追加目录；客户端应使用相对于该目录的路径，不要通过把根目录设为项目根来保留旧写法。
+- **远程参考音频默认关闭**。只有显式设置 `GSV_ALLOW_REMOTE_AUDIO=1`（或 `true`/`yes`/`on`）后，音频字段才接受 `http://` / `https://` URL；未开启时返回 400，且不会建立任何出站连接。开启后仍受逐跳地址校验、连接地址绑定、重定向限制、大小/类型/后缀限制和下载并发预算约束。该开关应只在你确认需要远程音频时启用，不能替代出网防火墙。
 - **自动识别提示词**需要安装可用的 `qwen_asr` 并以 `--use_asr` 启动。服务成功加载 Qwen3-ASR 后，`prompt_text` 可以省略或留空。默认启动方式下，请直接提供提示词。
 
 ### 🎛️ 每次请求可以用不同的模型吗？
 
-可以！所有合成接口都接受可选的 `gpt_model` 和 `sovits_model`，值为服务端的权重路径。GET 使用查询参数，POST 使用 JSON 字段。下面是可以添加到合成请求中的两个字段：
+可以！所有合成接口都接受可选的 `gpt_model` 和 `sovits_model`，值为服务端权重路径。路径必须位于启动参数 `--models_dir` 指定的模型目录内；相对路径相对于该目录解析，目录外的绝对路径、父目录穿越和符号链接逃逸都会被拒绝。GET 使用查询参数，POST 使用 JSON 字段。下面是可以添加到合成请求中的两个字段：
 
 ```json
 {
-  "gpt_model": "weights/voice_a.ckpt",
-  "sovits_model": "weights/voice_a.pth"
+  "gpt_model": "voice_a.ckpt",
+  "sovits_model": "voice_a.pth"
 }
 ```
 
 只传一项时，另一项使用服务当前的默认权重。两项都省略时，整次请求使用默认组合。API 负责选择路径，TTS 实例负责加载和复用权重。
 
-要为**后续请求**修改默认值，调用 `GET /set_gpt_weights` 或 `GET /set_sovits_weights`，通过查询参数 `weights_path` 指定路径。成功返回 `{"message":"success"}`。按请求指定权重不会改写默认值。切换接口和合成请求共用模型缓存，默认权重被淘汰后，下次用到时会重新加载。
+要为**后续请求**修改默认值，调用 `GET /set_gpt_weights` 或 `GET /set_sovits_weights`，通过查询参数 `weights_path` 指定路径。成功返回 `{"message":"success"}`。按请求指定权重不会改写默认值。切换接口和合成请求共用模型缓存，默认权重被淘汰后，下次用到时会重新加载。`weights_path` 同样受上述模型目录边界约束。**模型切换接口默认禁用**；需要启用时在启动 API 前设置 `GSV_ALLOW_MODEL_SWITCHING=1`（或 `true`/`yes`/`on`），并建议仅在受信管理网络中暴露该服务。
 
 ## 📦 批量合成：一段台词，一个文件
 

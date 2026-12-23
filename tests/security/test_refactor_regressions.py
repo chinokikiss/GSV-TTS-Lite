@@ -66,11 +66,16 @@ def test_budget_release_skips_many_closed_event_loops_iteratively():
     stale_waiters = 1500
     budget.in_flight = 1
 
+    class ClosedLoop:
+        def is_closed(self):
+            return True
+
+    class StaleFuture:
+        def cancelled(self):
+            return False
+
     for _ in range(stale_waiters):
-        loop = asyncio.new_event_loop()
-        future = loop.create_future()
-        loop.close()
-        budget._waiters.append((loop, future))
+        budget._waiters.append((ClosedLoop(), StaleFuture()))
 
     budget.waiting = stale_waiters
     budget.release()
