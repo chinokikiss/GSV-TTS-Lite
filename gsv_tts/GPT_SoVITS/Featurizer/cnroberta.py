@@ -1,11 +1,12 @@
-import os
+from pathlib import Path
+from typing import List
+
+import numpy as np
 import torch
 import torch.nn as nn
-import numpy as np
+from transformers import AutoModel, AutoTokenizer
+
 from ...Config import Config
-from transformers import AutoModelForMaskedLM, AutoTokenizer
-from typing import List
-from pathlib import Path
 
 try:
     import onnxruntime as ort
@@ -104,58 +105,48 @@ class CNRoberta(nn.Module):
     - GPU: 使用 PyTorch 模型 (CUDA 加速)
     - CPU: 使用 INT8 Dynamic ONNX (更快、更省内存)
     """
-    
+
     def __init__(self, base_path, tts_config: Config):
         super().__init__()
-        self.base_path = base_path
+        self.base_path = Path(base_path)
         self.tts_config = tts_config
-        self.use_onnx = False
-        
-        # 判断是否使用 ONNX (仅 CPU 场景)
-        if tts_config.device.type == "cpu" and HAS_ONNXRUNTIME:
-            onnx_path = Path(base_path) / "cnroberta_int8_dynamic.onnx" if isinstance(base_path, str) else base_path / "cnroberta_int8_dynamic.onnx"
-            if onnx_path.exists():
-                self.use_onnx = True
-        
+        self.use_onnx = (
+            tts_config.device.type == "cpu"
+            and HAS_ONNXRUNTIME
+            and (self.base_path / "cnroberta_int8_dynamic.onnx").is_file()
+        )
+        self.model = None
         if self.use_onnx:
-            self.model = CNRobertaONNX(base_path, tts_config)
-        else:
-            self.tokenizer = AutoTokenizer.from_pretrained(base_path)
-            self.bert_model = AutoModelForMaskedLM.from_pretrained(base_path)
-            self.bert_model.eval()
-            self.bert_model.to(tts_config.device, tts_config.dtype)
-            self.model = None
-    
+            self.model = CNRobertaONNX(self.base_path, tts_config)
+            return
+
+        self.tokenizer = AutoTokenizer.from_pretrained(self.base_path)
+        # 原模型取 hidden_states[-3]，无需最后两层、池化层和词表预测头。
+        model = AutoModel.from_pretrained(self.base_path, add_pooling_layer=False)
+        model.encoder.layer = model.encoder.layer[:-2]
+        model.config.num_hidden_layers = len(model.encoder.layer)
+        self.bert_model = model.eval().to(tts_config.device, tts_config.dtype)
+
+    @torch.no_grad()
     def forward(self, word2ph_list: List):
+        if not word2ph_list:
+            return []
         if self.use_onnx:
             return self.model(word2ph_list)
+
+        texts = ["".join(item["word"]) for item in word2ph_list]
+        inputs = self.tokenizer(texts, padding=True, truncation=True, max_length=512, return_tensors="pt")
+
+        # 在 CPU 上展开音素索引，跳过 CLS 和 SEP，避免 GPU 动态确定输出长度。
+        lengths = inputs.attention_mask.sum(dim=1).tolist()
+        indices = [np.repeat(np.arange(1, n - 1), item["ph"]) for n, item in zip(lengths, word2ph_list)]
+
+        model = self.bert_model
+        if min(lengths) == inputs.input_ids.size(1):
+            # 等长输入无填充，直接运行编码器，省去掩码构造与检查。
+            embeddings = model.embeddings(input_ids=inputs.input_ids.to(model.device))
+            hidden = model.encoder(embeddings, return_dict=False)[0]
         else:
-            return self._forward_pytorch(word2ph_list)
-    
-    def _forward_pytorch(self, word2ph_list: List):
-        with torch.no_grad():
-            texts = ["".join(word2ph["word"]) for word2ph in word2ph_list]
+            hidden = model(**inputs.to(model.device)).last_hidden_state
 
-            inputs = self.tokenizer(
-                texts, 
-                return_tensors="pt", 
-                padding=True, 
-                truncation=True, 
-                max_length=512
-            ).to(self.bert_model.device)
-            
-            res = self.bert_model(**inputs, output_hidden_states=True)
-            hidden_states = res["hidden_states"][-3]
-            
-            batch_phone_features = []
-            for i in range(len(texts)):
-                mask = inputs['attention_mask'][i] == 1
-                char_features = hidden_states[i][mask]
-                char_features = char_features[1:-1, :]
-                
-                repeats = torch.tensor(word2ph_list[i]["ph"], device=char_features.device)
-                phone_feature = torch.repeat_interleave(char_features, repeats, dim=0)
-                
-                batch_phone_features.append(phone_feature)
-
-            return batch_phone_features
+        return [row.index_select(0, torch.from_numpy(idx).to(row.device)) for row, idx in zip(hidden, indices)]
